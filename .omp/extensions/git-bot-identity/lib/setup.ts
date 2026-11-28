@@ -605,12 +605,24 @@ export async function notifyIfUnconfigured(deps: SetupDeps): Promise<void> {
  * human to run it when no config exists. The wizard must receive the PRISTINE
  * spawn — see the execution-boundary note at the top of this file.
  */
-export function installSetup(pi: SetupHookApi, opts: { credsDir: string; spawn: SpawnFn }): void {
-	const { credsDir, spawn } = opts;
+export function installSetup(
+	pi: SetupHookApi,
+	opts: { credsDir: string; spawn: SpawnFn; sandbox?: boolean },
+): void {
+	const { credsDir, spawn, sandbox = false } = opts;
 
 	pi.registerCommand("git-bot-setup", {
 		description: "Interactively configure the git-bot agent account (PAT, identity, GPG signing key).",
 		handler: async (_args: string, ctx: ExtensionCommandContext) => {
+			if (sandbox) {
+				// The creds dir is not mounted and the wizard would write secrets it
+				// cannot keep out of the sandbox. Setup belongs to the host.
+				ctx.ui.notify(
+					"git-bot-identity: /git-bot-setup is unavailable in the sandbox. Run it on the host (OMP_NO_SANDBOX=1) instead.",
+					"warning",
+				);
+				return;
+			}
 			await runSetup({ ui: ctx.ui, spawn, credsDir });
 		},
 	});
@@ -618,8 +630,9 @@ export function installSetup(pi: SetupHookApi, opts: { credsDir: string; spawn: 
 	pi.on("session_start", async (_event: SessionStartEvent, ctx: ExtensionContext) => {
 		// Only nudge in the interactive TUI where the notification surface exists;
 		// never in rpc/json/print. This handler shows NO dialog, so it neither trips
-		// the 30s handler timeout nor occupies omp's single dialog slot.
-		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+		// the 30s handler timeout nor occupies omp's single dialog slot. The
+		// sandbox has no config to read, so it never nudges.
+		if (sandbox || ctx.mode !== "tui" || !ctx.hasUI) return;
 		await notifyIfUnconfigured({ ui: ctx.ui, spawn, credsDir });
 	});
 }

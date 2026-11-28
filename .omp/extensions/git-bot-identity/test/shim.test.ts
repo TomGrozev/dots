@@ -13,6 +13,7 @@ import {
 	GRANT_CLIENT_PATH,
 	defaultProbeGrantSocket,
 	installShim,
+	instanceId,
 	removeShimState,
 	SWEEP_GRACE_MS,
 	sweepStaleShimState,
@@ -688,7 +689,7 @@ describe("stale-state sweep", () => {
 
 	test("drops the legacy shim dir once no other process holds a live socket", async () => {
 		writeFileSync(join(dir, "grant-99999.sock"), "");
-		writeFileSync(join(dir, `grant-${process.pid}.sock`), "");
+		writeFileSync(join(dir, `grant-${instanceId()}.sock`), "");
 		mkdirSync(join(dir, "shim"));
 
 		await sweepStaleShimState(dir, dead, pastGrace);
@@ -697,8 +698,8 @@ describe("stale-state sweep", () => {
 	});
 
 	test("never removes this process's own entries", async () => {
-		const sock = join(dir, `grant-${process.pid}.sock`);
-		const shimDir = join(dir, `shim-${process.pid}`);
+		const sock = join(dir, `grant-${instanceId()}.sock`);
+		const shimDir = join(dir, `shim-${instanceId()}`);
 		writeFileSync(sock, "");
 		mkdirSync(shimDir);
 
@@ -706,6 +707,22 @@ describe("stale-state sweep", () => {
 
 		expect(existsSync(sock)).toBe(true);
 		expect(existsSync(shimDir)).toBe(true);
+	});
+
+	// A sandboxed omp is pid 2 under --unshare-pid, so two concurrent sessions
+	// share a pid. Their ids must still differ or they clobber each other's
+	// grant socket and shim dir.
+	test("instance id differs between processes even when pids would collide", async () => {
+		const shimTs = join(import.meta.dir, "..", "lib", "shim.ts");
+		const proc = Bun.spawn(
+			["bun", "-e", `import { instanceId } from ${JSON.stringify(shimTs)}; process.stdout.write(instanceId());`],
+			{ stdout: "pipe", stderr: "ignore" },
+		);
+		const childId = await new Response(proc.stdout).text();
+		await proc.exited;
+		expect(childId).toMatch(/^\d+-[0-9a-f]{8}$/);
+		expect(childId).not.toBe(instanceId());
+		expect(instanceId()).toBe(instanceId());
 	});
 });
 

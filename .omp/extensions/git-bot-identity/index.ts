@@ -65,21 +65,13 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import {
-	createBotConfigCache,
-	sameConfigStamp,
-	spawnCollect,
-	CONFIG_DIR,
-	type BotConfigSnapshot,
-	type ConfigStamp,
-	type SpawnFn,
-} from "./lib/config";
-import { ensureBotKey, importBotKey } from "./lib/gpg";
-import { buildBotCommitEnv, buildBotEnv, installCoauthorHook, type BotEnvConfig } from "./lib/env";
+import { spawnCollect, CONFIG_DIR, type SpawnFn } from "./lib/config";
+import { createBotGrantResolver } from "./lib/grant-resolver";
 import { neutralBaseEnv, writeDenyConfig } from "./lib/neutralize";
 import { installShim, installShimCleanup, isShimPathEntry, shimDirFor, sweepStaleShimState } from "./lib/shim";
-import { getGrantServer, type GrantDecision, type GrantResolver } from "./lib/grant-server";
-import { blockGuidance } from "./lib/guidance";
+import { getGrantServer, type GrantDecision } from "./lib/grant-server";
+import { requestGrant } from "./lib/broker-client";
+import { isSandboxMode, SANDBOX_SHIM_BASE, SANDBOX_VIEW_DIR, sandboxGrantSocket } from "./lib/sandbox";
 import { installSetup } from "./lib/setup";
 import { installCommitAsMe } from "./lib/commit-as-me";
 import { installNativeCommitEnv, type NativeCommitGrant } from "./lib/native-commit";
@@ -89,6 +81,10 @@ interface CreateOptions {
 	credsDir?: string;
 	/** Subprocess override (tests); used for git config reads and gpg key setup. */
 	spawn?: SpawnFn;
+	/** Sandbox-mode override (tests). Production reads OMP_SANDBOX from the env. */
+	sandbox?: boolean;
+	/** Broker socket override (tests). Production reads GBI_GRANT_SOCK. */
+	grantSock?: string;
 }
 
 /**
@@ -143,6 +139,10 @@ interface BotIdentityBind {
  * mutation.
  */
 export async function createDefault(options: CreateOptions = {}): Promise<BotIdentityBind> {
+	// Inside the bubblewrap sandbox the wrapper owns the credential boundary:
+	// the creds dir is not mounted, config.json is unreadable, and the host
+	// broker answers grants over GBI_GRANT_SOCK. Never read the creds dir here.
+	if (options.sandbox ?? isSandboxMode()) return createSandboxBind(options);
 	const credsDir = options.credsDir ?? CONFIG_DIR;
 	// Process-wide pristine snapshot, taken at first bind before the default
 	// export neutralizes process.env — so later binds (subagents, new sessions)
@@ -180,24 +180,23 @@ export async function createDefault(options: CreateOptions = {}): Promise<BotIde
 	const pristineSpawn: SpawnFn = (cmd, env) => spawnCollect(cmd, env, pristineEnv);
 	const spawn = options.spawn ?? pristineSpawn;
 
-	// Live config cache: grant requests re-stat config.json and reload only when
-	// it changed, so /git-bot-setup, a rotated token, or a hand edit takes effect
-	// on the next git/gh call without restarting omp. Warm it once here so
-	// commit_as_me and the initial refusal state reflect the config at bind — and
-	// so a broken identity setup warns distinctly at load. A broken identity must
-	// NOT escape as a load error: the default export installs the neutral overlay
-	// only after this returns, so throwing here would leave the process env
-	// unguarded (fail-open). `identity === null` keeps every request refused.
-	const configCache = createBotConfigCache(credsDir, spawn);
-	const initialConfig = await configCache.refresh();
+	// The shared resolver serves the grant server below, commit_as_me's bot
+	// branch, and omp's native commit path. It warms the config cache once here
+	// so the initial refusal state reflects the config at bind, and a broken
+	// identity warns distinctly at load. A broken identity must NOT escape as a
+	// load error: the default export installs the neutral overlay only after this
+	// returns, so throwing here would leave the process env unguarded
+	// (fail-open). A null identity keeps every request refused.
+	const bot = createBotGrantResolver({ credsDir, spawn, realPath });
+	const initialConfig = await bot.refresh();
 	if (initialConfig.identityWarning !== null) {
 		console.warn(
-			`[git-bot-identity] human identity unresolved — all git/gh writes stay blocked: ${initialConfig.identityWarning}`,
+			`[git-bot-identity] human identity unresolved: all git/gh writes stay blocked: ${initialConfig.identityWarning}`,
 		);
 	}
 
-	// Scaffold the neutral environment (strip by default), unconditionally — the
-	// eval kernel must be credential-neutral whether or not the bot is
+	// Scaffold the neutral environment (strip by default), unconditionally, so
+	// the eval kernel is credential-neutral whether or not the bot is
 	// configured. The guidance shim resolves the real git/gh via the pristine
 	// PATH; the deny config strips any inherited credential helper.
 	writeDenyConfig(denyConfigPath);
@@ -205,129 +204,20 @@ export async function createDefault(options: CreateOptions = {}): Promise<BotIde
 	const realGit = Bun.which("git", { PATH: realPath }) ?? "git";
 	const realGh = Bun.which("gh", { PATH: realPath }) ?? "gh";
 
-	/**
-	 * The server computes a request's env on demand — there are no tickets. This
-	 * resolver reproduces what the removed tool_call hook used to build: `read`
-	 * grants the bot's transport only (no signing, no hook); `write` resolves the
-	 * signing key in precedence order (config.json signingKeyFile → signingKey →
-	 * generated bot key) and grants full bot credentials, plus the real PATH so
-	 * the shim's exec of the real git/gh resolves the real binaries and children.
-	 *
-	 * Every request refreshes the config cache first: config.json is re-statted
-	 * and reloaded only when it changed, so an edited config or a rotated token
-	 * is picked up on the next call. The resolved signing key id is cached per
-	 * config version, so an unchanged config never re-runs gpg import or
-	 * list-secret-keys.
-	 */
-	let signingCache: { stamp: ConfigStamp; keyId: string } | null = null;
-
-	type WriteConfigResult = { ok: true; envConfig: BotEnvConfig } | { ok: false; reason: string };
-
-	const resolveCommon = async () => {
-		const snapshot = await configCache.refresh();
-		const config = snapshot.config;
-		const identity = snapshot.identity;
-		if (config === null || identity === null) {
-			// Distinguish "never configured" (absent) from a config that exists but
-			// is unusable: the latter must name the parse problem, never serve a
-			// stale grant.
-			const cause =
-				snapshot.invalidReason !== null
-					? `config.json is invalid: ${snapshot.invalidReason}`
-					: snapshot.identityWarning !== null
-						? `human co-author identity unresolved: ${snapshot.identityWarning}`
-						: "bot credentials absent";
-			return { ok: false as const, reason: blockGuidance(cause) };
-		}
-		const base: BotEnvConfig = {
-			name: config.name,
-			email: config.email,
-			token: config.token,
-			humanName: identity.name,
-			humanNoreply: identity.email,
-		};
-		return { ok: true as const, snapshot, base };
-	};
-
-	// Write class: full bot credentials + signing for this call. The human
-	// keyring is never consulted.
-	const resolveWriteConfig = async (
-		snapshot: BotConfigSnapshot,
-		base: BotEnvConfig,
-	): Promise<WriteConfigResult> => {
-		const config = snapshot.config;
-		if (config === null) return { ok: false, reason: blockGuidance("bot credentials absent") };
-		const stamp = snapshot.stamp;
-		let signingKey =
-			stamp !== null && signingCache !== null && sameConfigStamp(signingCache.stamp, stamp)
-				? signingCache.keyId
-				: undefined;
-		if (signingKey === undefined) {
-			try {
-				if (config.signingKeyFile !== undefined) {
-					const { keyId } = await importBotKey(credsDir, config.signingKeyFile, spawn);
-					signingKey = config.signingKey ?? keyId;
-				} else if (config.signingKey !== undefined) {
-					signingKey = config.signingKey;
-				} else {
-					const { keyId } = await ensureBotKey(credsDir, config.email, spawn);
-					signingKey = keyId;
-				}
-			} catch (err) {
-				return {
-					ok: false,
-					reason: blockGuidance(`signing key setup failed: ${err instanceof Error ? err.message : String(err)}`),
-				};
-			}
-			if (stamp !== null) signingCache = { stamp, keyId: signingKey };
-		}
-		return { ok: true, envConfig: { ...base, signingKey } };
-	};
-
-	const resolver: GrantResolver = async mode => {
-		const common = await resolveCommon();
-		if (!common.ok) return common;
-		if (mode === "read") {
-			return { ok: true, env: { ...buildBotEnv(common.base), PATH: realPath } };
-		}
-		const write = await resolveWriteConfig(common.snapshot, common.base);
-		if (!write.ok) return write;
-		installCoauthorHook(write.envConfig);
-		return { ok: true, env: { ...buildBotEnv(write.envConfig), PATH: realPath } };
-	};
-
-	// The native `/commit` path never runs `git`, so it needs the identity and
-	// signing key directly in the process environment.
-	const resolveBotCommitEnv = async (): Promise<NativeCommitGrant> => {
-		const common = await resolveCommon();
-		if (!common.ok) return common;
-		const write = await resolveWriteConfig(common.snapshot, common.base);
-		if (!write.ok) return write;
-		try {
-			installCoauthorHook(write.envConfig);
-		} catch (err) {
-			// Identity and signing still work without the trailer hook.
-			console.warn(
-				`[git-bot-identity] co-author hook not installed: ${err instanceof Error ? err.message : String(err)}`,
-			);
-		}
-		return { ok: true, env: buildBotCommitEnv(write.envConfig) };
-	};
-
 	// One server per process per creds dir, shared across binds. This bind's
 	// resolver becomes the live one.
-	const grant = getGrantServer(credsDir, resolver);
-	// Sweep per-process state left by dead pids (sockets and `shim-<pid>` dirs)
-	// plus the legacy shared `shim/`, before installing this process's shim: a
-	// crashed predecessor's dir must never be mistaken for ours. Liveness is
-	// probed on the socket, not the pid, because a pid from another PID
-	// namespace (a sandboxed omp) must never be judged dead.
+	const grant = getGrantServer(credsDir, bot.resolver);
+	// Sweep per-instance state left by dead processes (sockets and `shim-<id>`
+	// dirs) plus the legacy shared `shim/`, before installing this process's
+	// shim: a crashed predecessor's dir must never be mistaken for ours.
+	// Liveness is probed on the socket, not the pid, because a pid from another
+	// PID namespace (a sandboxed omp) must never be judged dead.
 	await sweepStaleShimState(credsDir);
 	try {
 		installShim(credsDir, { git: realGit, gh: realGh, runtime: process.execPath });
 	} catch (err) {
 		// A resolved real git/gh inside the creds dir would make a wrapper exec
-		// itself; refuse to install it. Warn and carry on — the neutral env still
+		// itself; refuse to install it. Warn and carry on: the neutral env still
 		// strips credentials, so writes fail closed even without the guidance shim.
 		console.warn(`[git-bot-identity] shim not installed: ${err instanceof Error ? err.message : String(err)}`);
 	}
@@ -339,12 +229,79 @@ export async function createDefault(options: CreateOptions = {}): Promise<BotIde
 		neutralEnv,
 		pristineSpawn,
 		pristineEnv,
+		getBot: bot.getBot,
+		resolveBotWriteEnv: async () => bot.resolver("write"),
+		resolveBotCommitEnv: bot.resolveCommitEnv,
+	};
+}
+
+/**
+ * Sandbox bind: the wrapper (bin/omp-sandbox) already built the credential
+ * boundary, so there is nothing to neutralize, sweep, serve, or read here.
+ *
+ *  - No config.json: the creds dir is not mounted, and reading it would only
+ *    fail. Identity and signing come from the host broker over GBI_GRANT_SOCK.
+ *  - No in-process grant server: the broker is the only grant server. The env
+ *    keeps the wrapper's socket path.
+ *  - No creds-dir sweep and no shim cleanup: /tmp is a per-run tmpfs, so a
+ *    crashed sandbox's shim and socket vanish with it.
+ *  - The shim is installed under /tmp/gbi-shim, never the creds dir, because
+ *    the creds dir is absent and /tmp is writable.
+ *
+ * The neutral overlay points only at wrapper-provided view paths (/run/gbi), so
+ * no creds-dir path can reach a child.
+ */
+async function createSandboxBind(options: CreateOptions): Promise<BotIdentityBind> {
+	// The process env is already the wrapper's sandbox env. Copy it rather than
+	// use the process-wide pristine snapshot: that snapshot may belong to a host
+	// bind and must never leak host paths or values into the sandbox.
+	const snapshot = { ...process.env } as Record<string, string>;
+	const shimDir = shimDirFor(SANDBOX_SHIM_BASE);
+	// Drop any sandbox shim dir inherited from a previous bind, so the real PATH
+	// used by commit_as_me never routes human git through the bot shim.
+	const sandboxPath = (snapshot.PATH ?? "")
+		.split(":")
+		.filter(entry => !isShimPathEntry(SANDBOX_SHIM_BASE, entry))
+		.join(":");
+	const grantSock = options.grantSock ?? sandboxGrantSocket();
+	const denyConfigPath = join(SANDBOX_VIEW_DIR, "deny-gitconfig");
+	const gnupgHome = join(SANDBOX_VIEW_DIR, "gnupg");
+	const overlay = neutralBaseEnv({ shimDir, denyConfigPath, gnupgHome, realPath: sandboxPath, grantSock });
+	// Pristine for commit_as_me's human path: the wrapper env with this overlay
+	// removed where it merely repeats it, and never the broker socket.
+	const pristineEnv: Record<string, string> = { ...snapshot, PATH: sandboxPath };
+	for (const [key, value] of Object.entries(overlay)) {
+		if (key !== "PATH" && key !== "GBI_GRANT_SOCK" && pristineEnv[key] === value) delete pristineEnv[key];
+	}
+	delete pristineEnv.GBI_GRANT_SOCK;
+	const pristineSpawn: SpawnFn = (cmd, env) => spawnCollect(cmd, env, pristineEnv);
+	const spawn = options.spawn ?? pristineSpawn;
+
+	const realGit = Bun.which("git", { PATH: sandboxPath }) ?? "git";
+	const realGh = Bun.which("gh", { PATH: sandboxPath }) ?? "gh";
+	try {
+		installShim(SANDBOX_SHIM_BASE, { git: realGit, gh: realGh, runtime: process.execPath });
+	} catch (err) {
+		console.warn(`[git-bot-identity] shim not installed: ${err instanceof Error ? err.message : String(err)}`);
+	}
+
+	return {
+		neutralEnv: overlay,
+		pristineSpawn,
+		pristineEnv,
+		// The bot identity for commit_as_me's dialog and trailer comes from a
+		// read grant: the broker re-reads config.json, so a rotated config needs
+		// no rebind. null when the broker is unreachable or the bot is
+		// unconfigured, which omits the bot row rather than inventing an identity.
 		getBot: async () => {
-			const snapshot = await configCache.refresh();
-			return snapshot.config === null ? null : { name: snapshot.config.name, email: snapshot.config.email };
+			const grant = await requestGrant(grantSock, "read");
+			if (!grant.ok) return null;
+			const name = grant.env.GIT_AUTHOR_NAME;
+			const email = grant.env.GIT_AUTHOR_EMAIL;
+			return name !== undefined && email !== undefined && name !== "" && email !== "" ? { name, email } : null;
 		},
-		resolveBotWriteEnv: async () => resolver("write"),
-		resolveBotCommitEnv,
+		resolveBotWriteEnv: () => requestGrant(grantSock, "write"),
+		resolveBotCommitEnv: () => requestGrant(grantSock, "native"),
 	};
 }
 
@@ -354,7 +311,9 @@ export default async function (pi: ExtensionAPI) {
 	// Register the interactive setup wizard + on-launch prompt BEFORE the env is
 	// neutralized: the wizard must run through the pristine (`pristineSpawn`)
 	// spawn captured above so its gh/gpg subprocesses are never self-blocked.
-	installSetup(pi, { credsDir: CONFIG_DIR, spawn: pristineSpawn });
+	// Inside the sandbox the command refuses and the nudge is skipped, because
+	// the creds dir is absent there.
+	installSetup(pi, { credsDir: CONFIG_DIR, spawn: pristineSpawn, sandbox: isSandboxMode() });
 	// Register the human-identity commit tool. It runs git with `pristineEnv`
 	// (real PATH, human config/signing), so it is unaffected by the neutral
 	// overlay installed below.

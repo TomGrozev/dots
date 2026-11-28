@@ -8,8 +8,8 @@
  * without it, every git/gh call would start an omp that itself ran git through
  * the shim, recursing until memory ran out.
  *
- * It reads the socket path and the requested mode (`read` | `write`) from its
- * own env, asks the grant server (lib/grant-server.ts) for that mode's env, and
+ * It reads the socket path and the requested mode (`read` | `write` | `native`)
+ * from its own env, asks the grant server (lib/grant-server.ts) for that mode's env, and
  * prints POSIX-shell `export KEY=value` lines on stdout — exit 0 iff the server
  * granted. Values are single-quoted so the caller can `eval` them; the token
  * never reaches argv or disk. On refusal, the server's reason is written to
@@ -29,7 +29,7 @@
 
 const sock = process.env.GBI_GRANT_SOCK;
 const mode = process.env.GBI_GRANT_MODE;
-if (!sock || (mode !== "read" && mode !== "write")) process.exit(1);
+if (!sock || (mode !== "read" && mode !== "write" && mode !== "native")) process.exit(1);
 
 /** A revocation/refusal comes back as JSON `{ok:false,reason}`; a transport or
  * protocol failure is this message. The shim prints whichever it gets, so an
@@ -53,7 +53,7 @@ interface SocketData {
  * message. A function (not inline) so the never-returning catch is a definite
  * termination for the type checker. Takes the already-narrowed socket/mode so
  * the closure does not lose the outer guard's narrowing. */
-async function fetchReply(socketPath: string, grantMode: "read" | "write"): Promise<string> {
+async function fetchReply(socketPath: string, grantMode: "read" | "write" | "native"): Promise<string> {
 	try {
 		const { promise, resolve, reject } = Promise.withResolvers<string>();
 		let buf = "";

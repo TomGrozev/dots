@@ -60,7 +60,8 @@ export function coAuthorTrailer(config: BotEnvConfig): string {
 	return `Co-authored-by: ${config.humanName} <${config.humanNoreply}>`;
 }
 
-export function buildBotEnv(config: BotEnvConfig): Record<string, string> {
+export function buildBotEnv(config: BotEnvConfig, dir?: string): Record<string, string> {
+	const base = dir ?? botConfigDir();
 	const coAuthor = coAuthorTrailer(config);
 	const tokenInsteadOf = `url.https://x-access-token:${config.token}@github.com/.insteadOf`;
 	// All bot-scoped git config rides the command-line scope (GIT_CONFIG_*),
@@ -78,16 +79,16 @@ export function buildBotEnv(config: BotEnvConfig): Record<string, string> {
 	pairs.push(
 		[tokenInsteadOf, "git@github.com:"],
 		[tokenInsteadOf, "ssh://git@github.com/"],
-		["core.hooksPath", join(botConfigDir(), "hooks")],
+		["core.hooksPath", join(base, "hooks")],
 	);
 
 	const env: Record<string, string> = {
 		// Static, credential-less deny config (written once by createDefault;
 		// see lib/neutralize.ts), so the human's global git config stays
 		// shadowed. Never per-call, never holds a secret.
-		GIT_CONFIG_GLOBAL: join(botConfigDir(), "deny-gitconfig"),
+		GIT_CONFIG_GLOBAL: join(base, "deny-gitconfig"),
 		GIT_CONFIG_COUNT: String(pairs.length),
-		GNUPGHOME: join(botConfigDir(), "gnupg"),
+		GNUPGHOME: join(base, "gnupg"),
 		GIT_AUTHOR_NAME: config.name,
 		GIT_AUTHOR_EMAIL: config.email,
 		GIT_COMMITTER_NAME: config.name,
@@ -111,7 +112,8 @@ export function buildBotEnv(config: BotEnvConfig): Record<string, string> {
  * config directly. This overlay carries identity, signing, and the co-author
  * trailer marker, but deliberately no PAT.
  */
-export function buildBotCommitEnv(config: BotEnvConfig): Record<string, string> {
+export function buildBotCommitEnv(config: BotEnvConfig, dir?: string): Record<string, string> {
+	const base = dir ?? botConfigDir();
 	const pairs: Array<[string, string]> = [
 		["user.name", config.name],
 		["user.email", config.email],
@@ -123,11 +125,11 @@ export function buildBotCommitEnv(config: BotEnvConfig): Record<string, string> 
 		// off so a human signing key is never pulled into a bot commit.
 		pairs.push(["commit.gpgsign", "false"]);
 	}
-	pairs.push(["core.hooksPath", join(botConfigDir(), "hooks")]);
+	pairs.push(["core.hooksPath", join(base, "hooks")]);
 
 	const env: Record<string, string> = {
 		GIT_CONFIG_COUNT: String(pairs.length),
-		GNUPGHOME: join(botConfigDir(), "gnupg"),
+		GNUPGHOME: join(base, "gnupg"),
 		GIT_AUTHOR_NAME: config.name,
 		GIT_AUTHOR_EMAIL: config.email,
 		GIT_COMMITTER_NAME: config.name,
@@ -148,8 +150,8 @@ export function buildBotCommitEnv(config: BotEnvConfig): Record<string, string> 
  * `prepare-commit-msg`. Both are idempotent: a message that already carries a
  * Co-authored-by line is left alone.
  */
-export function installCoauthorHook(config: BotEnvConfig): void {
-	const hooksDir = join(botConfigDir(), "hooks");
+export function installCoauthorHook(config: BotEnvConfig, dir?: string): void {
+	const hooksDir = join(dir ?? botConfigDir(), "hooks");
 	const coAuthor = coAuthorTrailer(config);
 	const trailer = `if [ -s "$COMMIT_MSG_FILE" ] && [ "$(tail -c 1 "$COMMIT_MSG_FILE" | wc -l)" -eq 0 ]; then
   printf '\\n' >> "$COMMIT_MSG_FILE"

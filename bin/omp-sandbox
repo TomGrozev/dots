@@ -6,9 +6,17 @@
 # still sign commits with the human's YubiKey through gpg-agent, so the human
 # keyring is reached only through gpg-agent's restricted extra socket. An agent
 # shell, by contrast, gets no D-Bus session bus, no SSH agent, no keyring files,
-# no ~/.config/gh and no writable human keyring. The bot credential dir stays
-# writable because the git-bot-identity extension writes its shims and grant
-# sockets there.
+# no ~/.config/gh and no writable human keyring.
+#
+# Bot identity: the git-bot-identity extension's secrets stay on the host. This
+# wrapper starts the extension's broker (broker.ts) as a host process and binds
+# its grant socket at /run/gbi/grant.sock. The sandbox also gets the
+# co-author hooks read-only, a public-only copy of the bot keyring plus the bot
+# gpg-agent's restricted extra socket, and a deny gitconfig under /run/gbi. The
+# creds dir itself (~/.config/git-bot-identity) is never mounted, so the bot
+# token, signing-key.asc and the host bot keyring cannot be read inside. If the
+# bot is unconfigured or the broker fails to start, omp still runs, just
+# without bot access.
 #
 # GPG: gpg needs the card-key stubs in private-keys-v1.d to find a smartcard
 # key, but it must never be able to export an on-disk secret key. So the
@@ -168,8 +176,16 @@ uid=$(id -u)
 runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$uid}
 
 cleanup_paths=()
+# The bot broker is a host child process, so it outlives a sandbox that exits
+# by signal unless cleanup reaps it here.
+broker_pid=""
 cleanup() {
   local path
+  if [ -n "$broker_pid" ]; then
+    kill "$broker_pid" 2>/dev/null
+    wait "$broker_pid" 2>/dev/null || true
+    broker_pid=""
+  fi
   for path in "${cleanup_paths[@]}"; do
     rm -rf -- "$path"
   done
@@ -177,6 +193,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # Fresh, writable GNUPGHOME: public keyring plus shadowed card stubs only.
 gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-gpg.XXXXXX") || {
@@ -215,6 +232,123 @@ printf 'update:\n  auto: false\n' >"$overlay"
 
 extra_socket=$(env -u GNUPGHOME gpgconf --list-dirs agent-extra-socket 2>/dev/null) || extra_socket=""
 
+# Bot access. The extension's secrets stay on the host: this wrapper starts its
+# broker, which serves grants over a 0600 socket, and stages only public
+# material for the sandbox. Any failure degrades to no bot access; it never
+# falls back to mounting the creds dir and never runs omp unsandboxed.
+creds_dir=$home_dir/.config/git-bot-identity
+gbi_tmp=""
+gbi_sock=""
+bot_gpg_home=""
+bot_extra_socket=""
+if [ -f "$creds_dir/config.json" ]; then
+  gbi_tmp=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-gbi.XXXXXX") || gbi_tmp=""
+  if [ -z "$gbi_tmp" ]; then
+    warn "cannot create the bot broker directory; continuing without bot access"
+  else
+    chmod 700 "$gbi_tmp"
+    cleanup_paths+=("$gbi_tmp")
+    # The broker sits next to this script in the dotfiles checkout. Try the
+    # repo path first, then the common install locations, so a moved checkout
+    # degrades to a warning instead of a broken launch.
+    broker_ts=""
+    for ext_root in \
+      "$(dirname "$script_path")/../.omp/extensions/git-bot-identity" \
+      "$home_dir/dots/.omp/extensions/git-bot-identity" \
+      "$home_dir/.omp/extensions/git-bot-identity"; do
+      if [ -f "$ext_root/broker.ts" ]; then
+        broker_ts=$(readlink -f "$ext_root/broker.ts") || broker_ts=""
+        break
+      fi
+    done
+    if [ -z "$broker_ts" ]; then
+      warn "git-bot-identity broker.ts not found; continuing without bot access"
+    else
+      gbi_sock=$gbi_tmp/grant.sock
+      BUN_BE_BUN=1 "$real_omp" "$broker_ts" \
+        --socket "$gbi_sock" \
+        --creds-dir "$creds_dir" \
+        --view-dir /run/gbi </dev/null >>"$gbi_tmp/broker.log" 2>&1 &
+      broker_pid=$!
+      # Bounded wait: a hung broker must not hold the launch.
+      wait_tenths=0
+      while [ ! -S "$gbi_sock" ] && [ "$wait_tenths" -lt 50 ]; do
+        kill -0 "$broker_pid" 2>/dev/null || break
+        sleep 0.1
+        wait_tenths=$((wait_tenths + 1))
+      done
+      if [ -S "$gbi_sock" ]; then
+        # Same content lib/neutralize.ts writeDenyConfig writes: an empty
+        # credential helper, so git cannot retrieve credentials.
+        printf '[credential]\n\thelper =\n' >"$gbi_tmp/deny-gitconfig"
+        chmod 600 "$gbi_tmp/deny-gitconfig"
+      else
+        warn "git-bot-identity broker did not start; continuing without bot access"
+        kill "$broker_pid" 2>/dev/null
+        wait "$broker_pid" 2>/dev/null || true
+        broker_pid=""
+        gbi_sock=""
+      fi
+    fi
+  fi
+else
+  warn "git-bot-identity is not configured; continuing without bot access"
+fi
+
+# Bot signing: gpg inside the sandbox talks to the host bot gpg-agent through
+# its restricted extra socket. Two staged keyrings keep signing and listing
+# separate: /run/gbi/gnupg holds public keys only (so `gpg -K` there lists no
+# secret keys, and signature verification works), while /run/gbi/gnupg-sign
+# additionally gets the forwarded agent socket for write/native grants.
+bot_gpg_sign_home=""
+bot_extra_socket=""
+bot_agent_socket_sandbox=""
+if [ -S "$gbi_sock" ] && [ -d "$creds_dir/gnupg" ]; then
+  if command -v gpg-connect-agent >/dev/null 2>&1 && command -v gpgconf >/dev/null 2>&1; then
+    # /bye connects and starts the agent when it is not running yet.
+    gpg-connect-agent --homedir "$creds_dir/gnupg" /bye >/dev/null 2>&1 || true
+    bot_extra_socket=$(gpgconf --homedir "$creds_dir/gnupg" --list-dirs agent-extra-socket 2>/dev/null) || bot_extra_socket=""
+    if [ -n "$bot_extra_socket" ] && [ -S "$bot_extra_socket" ]; then
+      bot_gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-bot-gpg.XXXXXX") || bot_gpg_home=""
+      if [ -n "$bot_gpg_home" ]; then
+        chmod 700 "$bot_gpg_home"
+        cleanup_paths+=("$bot_gpg_home")
+        bot_gpg_sign_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-bot-sign.XXXXXX") || bot_gpg_sign_home=""
+        if [ -n "$bot_gpg_sign_home" ]; then
+          chmod 700 "$bot_gpg_sign_home"
+          cleanup_paths+=("$bot_gpg_sign_home")
+        else
+          warn "cannot create the bot signing keyring; bot commits will not sign"
+        fi
+        for keydb in pubring.kbx trustdb.gpg; do
+          if [ -f "$creds_dir/gnupg/$keydb" ]; then
+            cp -p "$creds_dir/gnupg/$keydb" "$bot_gpg_home/$keydb"
+            chmod 600 "$bot_gpg_home/$keydb"
+            if [ -n "$bot_gpg_sign_home" ]; then
+              cp -p "$creds_dir/gnupg/$keydb" "$bot_gpg_sign_home/$keydb"
+              chmod 600 "$bot_gpg_sign_home/$keydb"
+            fi
+          fi
+        done
+        # gpg derives the socket directory from a hash of the homedir string,
+        # so ask gpgconf for the agent-socket path inside the sandbox instead
+        # of guessing. XDG_RUNTIME_DIR mirrors the value the sandbox will see.
+        # The client looks for the plain socket name, not `.extra`.
+        bot_agent_socket_sandbox=$(XDG_RUNTIME_DIR="$runtime_dir" gpgconf --homedir /run/gbi/gnupg-sign --list-dirs agent-socket 2>/dev/null) || bot_agent_socket_sandbox=""
+        if [ -z "$bot_agent_socket_sandbox" ]; then
+          warn "cannot derive the bot gpg socket path; bot commits may not sign"
+        fi
+      else
+        warn "cannot create the bot keyring; continuing without bot signing"
+      fi
+    else
+      warn "the host bot gpg-agent is not usable; continuing without bot signing"
+    fi
+  else
+    warn "gpgconf or gpg-connect-agent missing; continuing without bot signing"
+  fi
+fi
+
 # Agent shells inside the sandbox must reach the real binary when they run
 # `omp`; otherwise ~/.local/bin/omp (the wrapper symlink) re-enters bwrap.
 # A one-entry shim directory shadows only omp, so ~/.local/bin stays on PATH
@@ -232,7 +366,9 @@ IFS=:
 for dir in $PATH; do
   [ -n "$dir" ] || continue
   # git-bot-identity prepends per-process shim dirs to agent shells; omp
-  # installs its own, so an inherited one must not shadow the real gh/git.
+  # installs its own, so an inherited one must not shadow the real gh/git. The
+  # creds dir is not mounted, but a host PATH entry is still dropped; sandbox
+  # mode installs its shim at /tmp/gbi-shim instead.
   case "$dir" in
   "$home_dir/.config/git-bot-identity/shim" | "$home_dir/.config/git-bot-identity/shim-"*) continue ;;
   esac
@@ -279,7 +415,8 @@ fi
 
 # Agent toolchains. ~/.local is read-only: it holds the omp binary and the
 # sandbox wrapper, and the keyring directory is masked separately.
-add_rw "$home_dir/.config/git-bot-identity"
+# ~/.config/git-bot-identity is deliberately absent: the bot broker below
+# exposes only its socket and public material, never the creds dir.
 add_rw "$home_dir/.config/r3"
 add_rw "$home_dir/.cache"
 add_rw "$home_dir/.bun"
@@ -309,7 +446,8 @@ add_ro "$home_dir/.diagram-design"
 
 # The sandbox keyring (see the header). Bind it over the human default homedir
 # so gpg, git and pinentry agree on the path, and unset any inherited
-# GNUPGHOME (an agent shell's bot keyring must not leak in).
+# GNUPGHOME. The bot keyring lives at /run/gbi/gnupg and the extension selects
+# it per bot commit.
 bwrap_args+=(--bind "$gpg_home" "$human_gpg")
 bwrap_args+=(--unsetenv GNUPGHOME)
 
@@ -339,6 +477,9 @@ bwrap_args+=(
   --unsetenv GH_ENTERPRISE_TOKEN
   --unsetenv GITHUB_ENTERPRISE_TOKEN
   --unsetenv GH_CONFIG_DIR
+  # Only the broker below may provide a grant socket; an inherited value from
+  # another sandbox would point at a socket that does not exist here.
+  --unsetenv GBI_GRANT_SOCK
   --setenv XDG_RUNTIME_DIR "$runtime_dir"
   --setenv PATH "$clean_path"
   --setenv OMP_SANDBOX 1
@@ -367,9 +508,12 @@ case "$PWD" in
 "$home_dir" | / | /home | /tmp | /run | /dev | /proc | /sys | /usr | /etc) cwd_bind=0 ;;
 esac
 for secret in "$home_dir/.gnupg" "$home_dir/.ssh" "$home_dir/.local" \
-  "$home_dir/.config/gh" "$home_dir/.cc-safety-net"; do
+  "$home_dir/.config/gh" "$home_dir/.config/git-bot-identity" \
+  "$home_dir/.cc-safety-net"; do
   case "$secret/" in "$PWD/"*) cwd_bind=0 ;; esac
 done
+# A cwd inside the bot creds dir would bind the dir back in, secrets included.
+case "$PWD/" in "$home_dir/.config/git-bot-identity/"*) cwd_bind=0 ;; esac
 [ -d "$PWD" ] || cwd_bind=0
 
 bwrap_args+=(--ro-bind "$overlay" /run/omp-sandbox-config.yml)
@@ -385,6 +529,8 @@ for link in "$home_dir"/* "$home_dir"/.[!.]* "$home_dir/.config"/*; do
   [ -L "$link" ] || continue
   case "$link" in
   "$home_dir/.config/gh") continue ;;
+  # Never re-expose the bot creds dir, even if it is a symlink into ~/dots.
+  "$home_dir/.config/git-bot-identity") continue ;;
   esac
   target=$(readlink -f "$link" 2>/dev/null) || continue
   case "$target" in
@@ -399,6 +545,42 @@ done
 # symlink creation.
 if [ "$cwd_bind" = 1 ]; then
   bwrap_args+=(--bind "$PWD" "$PWD" --chdir "$PWD")
+fi
+
+# Bot access: the host broker's socket plus public-only material. The creds dir
+# itself is never bound, so its token, signing key and host keyring stay out.
+if [ -S "$gbi_sock" ]; then
+  bwrap_args+=(--perms 0700 --dir /run/gbi)
+  bwrap_args+=(--bind "$gbi_sock" /run/gbi/grant.sock)
+  bwrap_args+=(--bind "$gbi_tmp/deny-gitconfig" /run/gbi/deny-gitconfig)
+  bwrap_args+=(--setenv GBI_GRANT_SOCK /run/gbi/grant.sock)
+  if [ -d "$creds_dir/hooks" ]; then
+    bwrap_args+=(--ro-bind "$creds_dir/hooks" /run/gbi/hooks)
+  else
+    # The broker normally installs the hooks before serving the socket; an
+    # empty dir keeps the path in the broker env valid if it has not yet.
+    warn "bot co-author hooks missing at $creds_dir/hooks"
+    bwrap_args+=(--perms 0755 --dir /run/gbi/hooks)
+  fi
+  if [ -n "$bot_gpg_home" ]; then
+    # Public keys only: listing here shows no secret keys, and read-grant
+    # verification still finds the bot's public key.
+    bwrap_args+=(--bind "$bot_gpg_home" /run/gbi/gnupg)
+  fi
+  if [ -n "$bot_gpg_sign_home" ] && [ -n "$bot_extra_socket" ]; then
+    bwrap_args+=(--bind "$bot_gpg_sign_home" /run/gbi/gnupg-sign)
+    # The restricted extra socket must land on the agent-socket path gpg
+    # derives inside the sandbox; `.extra` is not what a client dials.
+    if [ -n "$bot_agent_socket_sandbox" ]; then
+      bot_sock_dir=$(dirname "$bot_agent_socket_sandbox")
+      bwrap_args+=(--perms 0700 --dir "$runtime_dir/gnupg")
+      [ "$bot_sock_dir" = "$runtime_dir/gnupg" ] ||
+        bwrap_args+=(--perms 0700 --dir "$bot_sock_dir")
+      bwrap_args+=(--bind "$bot_extra_socket" "$bot_agent_socket_sandbox")
+    fi
+    # Plain path fallback for clients that skip the hashed socket dir.
+    bwrap_args+=(--bind "$bot_extra_socket" /run/gbi/gnupg-sign/S.gpg-agent)
+  fi
 fi
 
 # A no-op run through the same namespace separates a bwrap setup failure

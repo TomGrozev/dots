@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getGrantServer, stopGrantServer, type GrantMode } from "../lib/grant-server";
+import { instanceId } from "../lib/shim";
 import { redeem, request } from "./grant-probe";
 
 let dir: string;
@@ -19,11 +20,11 @@ afterEach(() => {
 const echoResolver = (mode: GrantMode) => ({ ok: true as const, env: { MODE: mode } });
 
 describe("grant server", () => {
-	test("binds a per-pid socket, 0600, inside the creds dir, and reuses one server per dir", () => {
+	test("binds a per-instance socket, 0600, inside the creds dir, and reuses one server per dir", () => {
 		const a = getGrantServer(dir, echoResolver);
 		const b = getGrantServer(dir, echoResolver);
 		expect(b).toBe(a);
-		expect(a.socketPath).toBe(join(dir, `grant-${process.pid}.sock`));
+		expect(a.socketPath).toBe(join(dir, `grant-${instanceId()}.sock`));
 		expect(statSync(a.socketPath).mode & 0o777).toBe(0o600);
 	});
 

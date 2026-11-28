@@ -2,20 +2,21 @@
  * In-process grant server: the credential channel between the git/gh shim and
  * the extension.
  *
- * The shim classifies its own argv and asks this server — over a unix socket in
- * the creds dir whose path every shell inherits as `GBI_GRANT_SOCK` — for one of
- * two environments: a read-class `GET read` (bot transport only) or a
- * write-class `GET write` (full bot creds + signing). There are no tickets and
+ * The shim classifies its own argv and asks this server, over a unix socket in
+ * the creds dir whose path every shell inherits as `GBI_GRANT_SOCK`, for one of
+ * three environments: a read-class `GET read` (bot transport only), a
+ * write-class `GET write` (full bot creds + signing), or `GET native` (the
+ * no-PAT env omp's in-process commit path consumes). There are no tickets and
  * no per-call state: the server computes the answer on each request through a
  * resolver callback supplied by index.ts, so any process in the omp session that
  * reaches the socket can obtain bot credentials — by design.
  *
  * Credentials are NEVER written to disk by this module: the resolved env travels
- * only over the socket and through the caller's shell. The socket is per-pid
- * (`grant-<pid>.sock`) and 0600 inside a 0700 dir, so no other user can connect.
- * A bind unlinks only this pid's own leftover socket (a crashed run of the same
- * pid); sockets and shim dirs left by OTHER dead pids are swept at startup by
- * lib/shim.ts `sweepStaleShimState`, never touched here.
+ * only over the socket and through the caller's shell. The socket is per-instance
+ * (`grant-<id>.sock`, id from lib/shim.ts `instanceId`) and 0600 inside a 0700
+ * dir, so no other user can connect. A bind unlinks only this instance's own
+ * leftover socket; sockets and shim dirs left by OTHER dead instances are swept
+ * at startup by lib/shim.ts `sweepStaleShimState`, never touched here.
  *
  * One server per creds dir per process, shared across binds (omp re-imports the
  * extension per session/subagent) through a `Symbol.for` globalThis registry,
@@ -25,10 +26,13 @@
  */
 
 import { chmodSync, mkdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { instanceId } from "./shim";
 
-/** The two credential classes the shim can request. */
-export type GrantMode = "read" | "write";
+/** The credential classes a client can request. `native` is the no-PAT env for
+ * omp's in-process commit path (lib/native-commit.ts), served by the host broker
+ * so a sandboxed omp never needs the bot secret key. */
+export type GrantMode = "read" | "write" | "native";
 
 /** A grant answer: the env to apply, or a reason the request was refused. */
 export type GrantDecision = { ok: true; env: Record<string, string> } | { ok: false; reason: string };
@@ -67,16 +71,25 @@ function registry(): Map<string, GrantServer> {
  * Get (or lazily start) the process-wide grant server for `credsDir`. The
  * second and later binds in the same process reuse the first server's socket but
  * replace its resolver with their own.
+ *
+ * `options.socketPath` overrides the default per-instance socket under
+ * `credsDir`: the host broker binds a fixed path handed to it by the sandbox
+ * wrapper. Such a server is keyed by that path, not `credsDir`.
  */
-export function getGrantServer(credsDir: string, resolver: GrantResolver): GrantServer {
+export function getGrantServer(
+	credsDir: string,
+	resolver: GrantResolver,
+	options: { socketPath?: string } = {},
+): GrantServer {
 	const reg = registry();
-	const existing = reg.get(credsDir);
+	const key = options.socketPath ?? credsDir;
+	const existing = reg.get(key);
 	if (existing) {
 		existing.setResolver(resolver);
 		return existing;
 	}
-	const server = startGrantServer(credsDir, resolver);
-	reg.set(credsDir, server);
+	const server = startGrantServer(credsDir, resolver, options.socketPath);
+	reg.set(key, server);
 	return server;
 }
 
@@ -85,19 +98,22 @@ export function stopGrantServer(credsDir: string): void {
 	registry().get(credsDir)?.stop();
 }
 
-/** Protocol: one request line `GET read\n` or `GET write\n`; one JSON response line. */
+/** Protocol: one request line `GET read\n`, `GET write\n` or `GET native\n`;
+ * one JSON response line. */
 async function handleRequest(line: string, resolver: GrantResolver): Promise<GrantDecision> {
-	const match = /^GET (read|write)\s*$/.exec(line);
-	if (!match) return { ok: false, reason: "malformed request: expected 'GET read' or 'GET write'" };
+	const match = /^GET (read|write|native)\s*$/.exec(line);
+	if (!match) return { ok: false, reason: "malformed request: expected 'GET read', 'GET write' or 'GET native'" };
 	return resolver(match[1] as GrantMode);
 }
 
-function startGrantServer(credsDir: string, resolver: GrantResolver): GrantServer {
-	mkdirSync(credsDir, { recursive: true, mode: 0o700 });
-	const socketPath = join(credsDir, `grant-${process.pid}.sock`);
-	// A leftover socket from a crashed run of THIS pid can never be live; unlink
-	// so bind succeeds. Another pid's socket is never touched here — dead pids'
-	// state is swept at startup by sweepStaleShimState (lib/shim.ts).
+function startGrantServer(credsDir: string, resolver: GrantResolver, socketOverride?: string): GrantServer {
+	const socketPath = socketOverride ?? join(credsDir, `grant-${instanceId()}.sock`);
+	const registryKey = socketOverride ?? credsDir;
+	if (socketOverride === undefined) mkdirSync(credsDir, { recursive: true, mode: 0o700 });
+	else mkdirSync(dirname(socketOverride), { recursive: true, mode: 0o700 });
+	// A leftover socket from a crashed run of THIS instance can never be live; unlink
+	// so bind succeeds. Another instance's socket is never touched here; dead
+	// instances' state is swept at startup by sweepStaleShimState (lib/shim.ts).
 	rmSync(socketPath, { force: true });
 
 	let currentResolver = resolver;
@@ -143,7 +159,7 @@ function startGrantServer(credsDir: string, resolver: GrantResolver): GrantServe
 		stop() {
 			listener.stop(true);
 			rmSync(socketPath, { force: true });
-			registry().delete(credsDir);
+			registry().delete(registryKey);
 		},
 	};
 }

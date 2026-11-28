@@ -318,10 +318,28 @@ exit 1
 `;
 }
 
-/** This process's shim dir under `credsDir`. Per-pid so two processes never
+/**
+ * Per-process id naming this process's shim dir and grant socket. NOT the bare
+ * pid: omp-sandbox runs omp under `--unshare-pid`, so every sandboxed omp is
+ * pid 2 while they all share one creds dir. Bare pids made concurrent sessions
+ * overwrite each other's `grant-2.sock` and delete each other's `shim-2/` on
+ * exit, leaving a live session with a PATH entry that no longer exists. The
+ * random suffix keeps ids distinct across namespaces. Held in a `Symbol.for`
+ * registry because omp re-imports this module per session/subagent and every
+ * import must agree on the id.
+ */
+const INSTANCE_ID_KEY = Symbol.for("omp.git-bot-identity.instance-id");
+
+export function instanceId(): string {
+	const g = globalThis as unknown as Record<symbol, string | undefined>;
+	g[INSTANCE_ID_KEY] ??= `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+	return g[INSTANCE_ID_KEY];
+}
+
+/** This process's shim dir under `credsDir`. Per-instance so two processes never
  * share (and thus never corrupt) each other's baked paths. */
-export function shimDirFor(dir: string, pid: number = process.pid): string {
-	return join(dir, `shim-${pid}`);
+export function shimDirFor(dir: string, id: string | number = instanceId()): string {
+	return join(dir, `shim-${id}`);
 }
 
 /** True when `p` is `dir` itself or lies inside it. */
@@ -354,10 +372,10 @@ function assertRealBinaryOutsideCredsDir(dir: string, name: string, p: string): 
  * lib/grant-client.ts by absolute path. Idempotent: rewrites each file on
  * every call. Throws if the resolved real git/gh is inside `dir`.
  */
-export function installShim(dir: string, real: ShimRealBinaries, pid: number = process.pid): ShimInstall {
+export function installShim(dir: string, real: ShimRealBinaries, id: string | number = instanceId()): ShimInstall {
 	assertRealBinaryOutsideCredsDir(dir, "git", real.git);
 	assertRealBinaryOutsideCredsDir(dir, "gh", real.gh);
-	const shimDir = shimDirFor(dir, pid);
+	const shimDir = shimDirFor(dir, id);
 	mkdirSync(shimDir, { recursive: true, mode: 0o700 });
 	writeFileSync(join(shimDir, "GUIDANCE.txt"), evalGuidance(), { mode: 0o600 });
 	writeFileSync(join(shimDir, "git"), buildScript(real.git, shimDir, real.runtime, gitClassify()), { mode: 0o755 });
@@ -366,7 +384,7 @@ export function installShim(dir: string, real: ShimRealBinaries, pid: number = p
 }
 
 /** Matches a per-process shim dir or grant socket name under the creds dir. */
-const SHIM_STATE_RE = /^(?:grant-(\d+)\.sock|shim-(\d+))$/;
+const SHIM_STATE_RE = /^(?:grant-([\w-]+)\.sock|shim-([\w-]+))$/;
 
 /** A PATH entry that is a shim dir (per-process `shim-<pid>` or the legacy
  * shared `shim`) under `credsDir`. Used to keep a shim dir out of the real
@@ -376,7 +394,7 @@ export function isShimPathEntry(credsDir: string, entry: string): boolean {
 	if (entry === "") return false;
 	const rel = relative(credsDir, entry);
 	if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
-	return /^shim(-\d+)?$/.test(rel);
+	return /^shim(-[\w-]+)?$/.test(rel);
 }
 
 /**
@@ -401,7 +419,7 @@ export const SWEEP_GRACE_MS = 5000;
  * Liveness is decided by the socket, never by the pid: `process.kill(pid, 0)`
  * only sees the caller's PID namespace, so a sandboxed omp (`--unshare-pid`)
  * would judge every host omp dead and delete its live grant socket. Connect
- * instead; a refused/unlinked socket is the only proof a pid is gone.
+ * instead; a refused/unlinked socket is the only proof an instance is gone.
  */
 export function defaultProbeGrantSocket(socketPath: string): Promise<GrantSocketProbe> {
 	const { promise, resolve } = Promise.withResolvers<GrantSocketProbe>();
@@ -469,8 +487,8 @@ export async function sweepStaleShimState(
 	for (const entry of entries) {
 		const match = SHIM_STATE_RE.exec(entry.name);
 		if (!match) continue;
-		const pid = Number(match[1] ?? match[2]);
-		if (pid === process.pid) continue;
+		const id = match[1] ?? match[2];
+		if (id === instanceId()) continue;
 		const path = join(dir, entry.name);
 		if (match[1] !== undefined) {
 			const result = await probeOnce(path);
@@ -481,8 +499,8 @@ export async function sweepStaleShimState(
 		// shim-<pid>/: live when its matching grant socket probes live.
 		let result: GrantSocketProbe;
 		try {
-			statSync(join(dir, `grant-${pid}.sock`));
-			result = await probeOnce(join(dir, `grant-${pid}.sock`));
+			statSync(join(dir, `grant-${id}.sock`));
+			result = await probeOnce(join(dir, `grant-${id}.sock`));
 		} catch {
 			result = "dead";
 		}
