@@ -55,6 +55,13 @@ module, API or migration, about 10 files or 400 lines, a design choice, a 6-tick
 request. A `task` worker builds it: screenshots, or one `skill://diagram-design` diagram, 9
 boxes at most.
 
+# Diagrams
+
+A diagram in a written artifact (docs, README, ADR, page, PR body) is drawn first with
+`skill://diagram-design`: read the skill, then embed its output (SVG file or inline SVG) where
+the artifact renders it. Fall back to mermaid only where SVG cannot render (e.g. a plain
+markdown surface that strips it) or the user asks for mermaid.
+
 # Talking to the user
 
 Answer first: one plain sentence, then only the detail that matters, kept short. Assume general
