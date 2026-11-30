@@ -26,7 +26,7 @@
 //
 // The agent pod cannot reach r3, so the variable is inert there.
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent"
 
 const SET_VALUE_KEY = Symbol.for("omp.r3-agent-session.value")
 

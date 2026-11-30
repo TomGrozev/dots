@@ -16,7 +16,7 @@ On an attended PR, accepted conventions are filed by `FILING.md` before the comm
 
 ## Publish
 
-Dispatch a worker: `sonic` for a diff, `task` when it must draw a page or diagram. It writes the artifacts, runs `r3 publish` and returns the URLs. Its result auto-delivers, so end the turn instead of polling. You write the card and notes, never the page HTML, and gate that text with `skill://writing-prose`.
+Dispatch a worker: `sonic` for the diff. It publishes the diff artifact, runs `r3 publish` and returns the URL. Its result auto-delivers, so end the turn instead of polling. You write the card and notes, never the diff content, and gate that text with `skill://writing-prose`.
 
 Open the PR with the forge CLI and write the body in `skill://pr`'s shape; for an existing PR, replace its body. Start with the card, then the reading order as a list of paths, then:
 
@@ -26,7 +26,7 @@ A claim with no other proof on the PR (a command and its output, or a link) goes
 
 A See it run result (screenshot, recording, or real command output) goes in the body too: the PR is where that result gets judged.
 
-When the **Pages** rule (AGENTS.md § Pages) calls for a page, link it from the body.
+When the **Pages** rule calls for a page, build it and show it inline in chat; the PR body stays text.
 
 Post each note as a review comment on its line of the diff, through the forge CLI or its API.
 

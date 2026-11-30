@@ -66,4 +66,4 @@ Trigger: a worker must add or change a public function head, a module layout or 
 - hitl: stop; the main session runs a new Shape review for it (`HITL.md` § Shape review).
 - afk: make the smallest change that works and report it.
 
-Record: a module layout or stored data shape change gets an ADR (`domain-modeling` format) in `docs/adr/` (fork: `.omp/docs/adr/`), following `skill://writing-prose` with its gate run; any other public addition is a note (`land` § Write the notes). A signature change inside an existing module needs no gate.
+Record: a module layout or stored data shape change gets an ADR (`skill://domain-modeling` format) in `docs/adr/` (fork: `.omp/docs/adr/`), following `skill://writing-prose` with its gate run; any other public addition is a note (`land` § Write the notes). A signature change inside an existing module needs no gate.

@@ -94,7 +94,7 @@ retry:
     designer:
       - neuralwatt/glm-5.3-flex:high
     advisor:
-      - neuralwatt/deepseek-v4.1-flash-flex:low
+      - neuralwatt/qwen3.6-35b-flex:high
 
 # --- Skills allowlist ----------------------------------------------------------
 # includeSkills is an allowlist of glob patterns applied to the FINAL listing
@@ -121,12 +121,13 @@ skills:
 
 # --- Discovery providers -------------------------------------------------------
 # disabledProviders is a single shared id namespace covering model providers and
-# discovery sources, and this array replaces the base config's wholesale — hence
-# the five entries it already carried, restated.
+# discovery sources, and this array replaces the base config's wholesale. The
+# three sink providers the base config carried (ollama, llama.cpp, lm-studio) are
+# restated here, and opencode and opencode-go are added.
 #
 # The five appended ids are discovery sources, not model providers: `claude`,
 # `codex`, `gemini`, `github` and `agents` (the `.agent[s]` root). When the
-# workspace is an untrusted repository — the PR-review job clones a PR head —
+# workspace is an untrusted repository, the PR-review job clones a PR head,
 # everything those providers contribute (skills, MCP servers, hooks, commands,
 # context files, settings) is attacker-controlled, so none of them may load.
 disabledProviders:
@@ -160,9 +161,8 @@ async:
   printWake: true
 
 # --- Tools and approvals -------------------------------------------------------
-# approvalMode: yolo is required for an unattended run — the base config pins
-# `write`, which stalls on anything outside workspace-write, and a stalled tool
-# call is a hung pod.
+# The base config already runs approvalMode: yolo, which an unattended pod needs:
+# a prompt has nobody to answer it, and a stalled tool call is a hung pod.
 #
 # Only commit_as_me is named here: tools.approval is a record, so it deep-merges
 # with the base config's per-tool entries and the rest are inherited. That tool's
@@ -170,7 +170,6 @@ async:
 # headless; under yolo a `prompt` policy would also fail closed with no
 # interactive UI, but `deny` states the intent.
 tools:
-  approvalMode: yolo
   approval:
     commit_as_me: deny
 

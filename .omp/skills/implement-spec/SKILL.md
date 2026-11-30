@@ -43,4 +43,4 @@ A stuck worker in any mode: hand the question to the user with the repro and the
 
 **Done when** every open ticket of the spec is implemented, reviewed, checked, and handed to `land`.
 
-At the end, the PR body shows every ticket with its mode, its gates and its blockers, as a ticket graph (AGENTS.md § Pages).
+At the end, the PR body shows every ticket with its mode, its gates and its blockers, as a ticket graph; when the **Pages** rule calls for a page, build it and show it inline in chat.

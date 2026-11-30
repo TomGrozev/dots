@@ -4,9 +4,9 @@ The steps run in this order.
 
 ## Review
 
-Run one round through a worker (`skill://r3-review`): dispatch `sonic` for a diff, `task` when it must draw a page or diagram. It writes the artifacts, runs `r3 publish` and returns the URLs. Its result auto-delivers, so end the turn instead of polling.
+Run one round through a worker (`skill://r3`): dispatch `sonic` for either a new diff or a new version of one. It publishes the diff artifact, runs `r3 publish` and returns the URL. Its result auto-delivers, so end the turn instead of polling.
 
-You write the card, notes and threads, never the page HTML. A review carries the card first, then each note as a comment on its line. Files go in reading order: entry point first, down the call path, tests beside the code they cover. That text is public: gate it with `skill://writing-prose` before the worker publishes.
+You write the card, notes and threads, never the diff content. A review carries the card first, then each note as a comment on its line. Files go in reading order: entry point first, down the call path, tests beside the code they cover. That text is public: gate it with `skill://writing-prose` before the worker publishes.
 
 A thread opens with its choice:
 

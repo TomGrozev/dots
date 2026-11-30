@@ -21,7 +21,7 @@
 //   WORKTREE_GC_INTERVAL_MS=60000 minimum gap between turn-driven sweeps
 //                                 (default 60 min; 0 sweeps every turn)
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent"
 
 const DEFAULT_INTERVAL_MS = 60 * 60_000
 const CLEAR_TIMEOUT_MS = 20_000

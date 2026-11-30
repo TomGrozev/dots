@@ -792,8 +792,8 @@ fi
 # WATCHDOG.md, config-devcontainer.yml and skills/ belong to the laptop and
 # devcontainer installs; the pod's skills/ is narrowed to the agent-workflow skills
 # linked after the loop. mcp.json is linked in both modes: the codebase-memory
-# server is how the pod's agent learns the ticket's repo, and the other three are
-# hosted (context7, gh_grep, deepwiki).
+# server is how the pod's agent learns the ticket's repo, and the other two are
+# hosted (context7, gh_grep).
 if [ "$AGENT_POD" = "true" ]; then
   omp_entries=(config.yml mcp.json AGENTS.md PERSONALITY.md agents extensions rules themes)
 else
@@ -1443,10 +1443,7 @@ MATT_POCOCK_SKILLS=(
   codebase-design
   diagnosing-bugs
   domain-modeling
-  grill-me
-  grill-with-docs
   grilling
-  handoff
   improve-codebase-architecture
   pr
   prototype
@@ -1454,11 +1451,9 @@ MATT_POCOCK_SKILLS=(
   retro
   setup-matt-pocock-skills
   tdd
-  teach
   to-questionnaire
   to-spec
   triage
-  wait-what
   wayfinder
   wizard
   writing-for-agents
@@ -1512,20 +1507,12 @@ if command -v npm &>/dev/null; then
   echo "  Installing apple-design skill..."
   npx skills add https://github.com/emilkowalski/skills --skill apple-design -a universal -y -g
 
-  # On-demand prose review (MIT). Its companion npm package
-  # avoid-ai-writing-detector is the deterministic prose gate that the local
-  # writing-prose skill runs; `npx` fetches it at gate time, so no global install
-  # is needed.
-  echo "  Installing avoid-ai-writing skill..."
-  npx skills add conorbronsdon/avoid-ai-writing --skill avoid-ai-writing -a universal -y -g
+  # The local writing-prose skill runs the avoid-ai-writing-detector npm package
+  # as its prose gate; `npx` fetches it at gate time, so no install is needed.
 
-  # The r3 review loop runs on the laptop only, so its skill installs with the
-  # r3 executable above, not in the pod. The skill defers to `r3 guide` for
-  # commands, so an r3 CLI update never makes it stale.
+  # The r3 review loop runs on the laptop only, so its tools install with the
+  # r3 executable above, not in the pod.
   if [ "$AGENT_POD" != "true" ]; then
-    echo "  Installing r3 review skill..."
-    npx skills add hyperlogue/r3 --skill publish-artifacts-to-r3 -a universal -y -g
-
     # Pre-PR security review of a diff (Apache-2.0), for interactive sessions only.
     echo "  Installing security-review skill..."
     npx skills add getsentry/skills --skill security-review -a universal -y -g

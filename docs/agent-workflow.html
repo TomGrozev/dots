@@ -106,7 +106,7 @@ flowchart TD
       <li>The two review points that matter most are threads on the lines they concern, each with its evidence, then 0 to 5 decisions. Decisions stay on the diff, even when the page shows the options side by side.</li>
       <li>A decision: one question, 2 or 3 options (A, B, C), one reason each.</li>
       <li>The agent's pick stays hidden until I reply. A bare "yes" with open decisions is not an answer.</li>
-      <li>The round ends when I archive the diff and every decision thread has my reply naming an option. The <code>r3-review</code> skill runs the round: each artifact gets its own watch, an async bash job. A watch dies when the session restarts, so the agent runs <code>r3 comment fetch</code> when it resumes. Other tickets keep building.</li>
+      <li>The round ends when I archive the diff and every decision thread has my reply naming an option. The <code>r3</code> skill runs the round: each artifact gets its own watch, an async bash job. A watch dies when the session restarts, so the agent runs <code>r3 comment fetch</code> when it resumes. Other tickets keep building.</li>
       <li>An answer that fixes a hard-to-undo choice becomes an ADR. Later tickets that build on it get edited to match.</li>
     </ul>
   </div>

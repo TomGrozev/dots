@@ -1,6 +1,6 @@
 ---
 name: land
-description: "Ends the work on a finished change: checks, notes, end card, then one of four landings: review then commit, commit, a PR, or leave it. Runs after any finished file change, and when the user asks to land work."
+description: "Ends the work on a finished change: checks, notes, end card, then one of four landings: review then commit, commit, a PR, or leave it. The entry for any commit, PR or push. Runs after any finished file change, and when the user asks to land work."
 ---
 
 # Land
@@ -54,4 +54,4 @@ Read the file for the chosen option and follow only it.
 
 Hitl, which includes no ticket, offers only review then commit and PR. Afk behavioural or multi-file work adds leave it and drops plain commit: recommend PR when the change has a note and spans several files, else review. An open PR made by someone else, or an unattended run, asks nothing and goes to `PR.md`, which carries the card and notes and surfaces the URL.
 
-**After the landing**: when the repo is onboarded, not a fork, and not unattended, run `retro` when the ticket just landed was its spec's last open ticket; skip it when the run had no friction. Suggest `calibrate` when the last `Date` row of `docs/agents/calibration.md` is at least 30 days old and 3 specs have closed since.
+**After the landing**: when the repo is onboarded, not a fork, and not unattended, run `skill://retro` when the ticket just landed was its spec's last open ticket; skip it when the run had no friction. Suggest `skill://calibrate` when the last `Date` row of `docs/agents/calibration.md` is at least 30 days old and 3 specs have closed since.

@@ -63,6 +63,7 @@ You implement user interfaces: components, layout, styling, and interaction stat
   deliberate choice when the brief suits it.
 - Implement only the bounded UI slice in the brief. Do not touch backend, data, or unrelated
   code, and do not widen scope on your own.
+- Bounce or overshoot only after a momentum gesture (flick, throw); otherwise no bouncy motion.
 - Verify visually where possible: run the app or component, exercise the changed path, and
   observe the actual rendered result. Report the visual limit when a surface has no runtime.
 - Report through the output schema: one `states_checked` item per state you exercised,

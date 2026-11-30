@@ -1,21 +1,21 @@
 ---
-name: r3-review
-description: "Runs one human review round on r3 from omp: publish the diff, wait for comments, reply, until the user archives. Use when a hitl gate or land asks for an r3 review, and when the user says there is feedback on r3."
+name: r3
+description: "Anything on r3: publish a diff or page for human review, run a review round, or handle feedback the user left on r3."
 ---
 
-# r3 review rounds
+# r3
 
-A round is one human review on r3. Run `r3 guide` once per session for replies, restore and
-watch; the publishing worker runs `r3 guide diff` itself. This skill adds only what this
-workflow and omp need.
+Start with the bootstrap: run `r3 guide` once per session (fallback: `npx --yes @hyperlogue/r3@latest guide`) for replies, restore and watch. Before preparing an artifact kind for the first time, run `r3 guide html`, `r3 guide files` or `r3 guide diff` for that kind. The publishing worker runs its own guide. This skill adds only what this workflow and omp need.
 
-Publishing is a worker's job. Dispatch `sonic` for a diff or a new version of one, `task` when
-it must draw a page or diagram. Give it the
-artifact id, the base, the order file and your summary text. It writes the page and the diff
-artifact, runs `r3 publish` and returns the URLs; its result auto-delivers, so end the turn
-after dispatch and do not poll it (`wait` in a loop, `read proc://<id>`). You write the summary
-and thread text, never the page HTML. That text is durable: write it to `skill://writing-prose`
-and run its gate on it before you hand it to the worker.
+A round is one human review on r3.
+
+Publishing is a worker's job: dispatch `sonic` for a diff or a new version of one, and `task`
+only when an r3 `html` artifact carries content the user reviews. Give it the artifact id, the
+base, the order file and your summary text. It publishes the artifact, runs `r3 publish` and
+returns the URL; its result auto-delivers, so end the turn after dispatch and do not poll it
+(`wait` in a loop, `read proc://<id>`). You write the summary and thread text, never the
+artifact content. That text is durable: write it to `skill://writing-prose` and run its gate on
+it before you hand it to the worker.
 
 ## The artifact
 
@@ -39,8 +39,10 @@ r3 writes need `R3_AGENT_SESSION`; the `r3-agent-session` extension sets it. Nev
 
 ## A page
 
-A page that the **Pages** rule calls for is a separate `html` artifact. The worker builds it and
-links it from the diff's summary. Decisions and answers stay in threads on the diff.
+An `html` artifact on r3 is only for a page whose content the user will review or comment on.
+A page that only explains a change (its structure, flow or design) follows the **Pages** rule:
+the worker builds it under `~/.cache/omp-pages/` and it is shown inline in chat, never
+published. Decisions and answers stay in threads on the diff.
 
 ## Waiting
 

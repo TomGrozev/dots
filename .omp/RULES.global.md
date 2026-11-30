@@ -24,8 +24,8 @@ the user is an escalation. A subagent's `write agent://all` fails, since only Ma
   the rest unverified.
 - **Graph first.** Structural questions (callers, definitions, impact) go to `codebase-memory-mcp`
   when the project is indexed; see `rule://codebase-memory`.
-- **Two strikes.** A second failure on the same problem without a new hypothesis means the model
-  is wrong: stop and report, since another blind attempt wastes time.
+- **Two strikes.** After two failures on the same problem, change the hypothesis or the evidence
+  source. Stop and report only when no testable hypothesis remains.
 - **No tool bypass.** A block naming a replacement tool ("Use the `glob` tool instead") is a
   redirect: use it. A denial naming no alternative stops the action: report the error word for
   word with up to three options, because a workaround hides the refusal.

@@ -106,27 +106,26 @@ skills:
   customDirectories:
     - ~/.agents/skills
   enableSkillCommands: true
+  # Loaded but kept out of the model's skill catalog: these are reached through
+  # /skill when a task calls for them, not by the model's own judgement.
+  manualSkills:
+    - apple-design
+    - frontend-design
+    - domain-modeling
+    - conventional-commit
+    - pr
 disabledProviders:
   - ollama
   - llama.cpp
   - lm-studio
 advisor:
-  enabled: false
+  enabled: true
   syncBacklog: "off"
   reviewMode: agent-end
   continueSeverity: blocker
 tools:
-  approvalMode: write
+  approvalMode: yolo
   approval:
-    bash: allow
-    eval: allow
-    task: allow
-    fetch: allow
-    web_search: allow
-    browser: allow
-    security_scan: allow
-    commit: allow
-    commit_as_me: allow
     mcp__codebase_memory_mcp_delete_project: deny
     mcp__codebase_memory_mcp_index_repository: prompt
     mcp__codebase_memory_mcp_ingest_traces: prompt
@@ -135,50 +134,8 @@ read:
   summarize:
     enabled: true
     prose: false
-# ponytail: patterns started as a copy of omp v18.17.0 DEFAULT_BASH_INTERCEPTOR_RULES (an array
-# replaces all defaults) and were edited here since, so they are not a verbatim copy of any release.
-# Re-diff against the installed omp source on every upgrade before assuming parity.
-# Re-checked for v19.1.0 (22 Nov 2026): upstream defaults are unchanged
-# since v18.22.2, so this fork remains current.
 bashInterceptor:
   enabled: true
-  patterns:
-    - pattern: '^\s*(?!tail\b[^;&|\n]*\s(?:-[A-Za-z0-9]*[fF][A-Za-z0-9]*|--follow(?:=\S*)?)(?=\s|;|&|\||$))(?:(?:head|tail|less|more)\s+|cat\s+(?!\s|(?:[02-9]>{1,2}\|?\s*[^\s>|]\S*\s+)*(?:<<|1?>(?!&)|&>)))'
-      tool: read
-      message: 'Use the `read` tool instead of cat/head/tail. Pass the target as `path`: {"path":"src/app.ts","i":"Reading app.ts"} for the first 150 lines, {"path":"src/app.ts:120-180"} for lines 120-180, {"path":"log.txt:-80"} for the last 80 lines. To follow a growing log, use `bash` with `name` and `ready`, then `read proc://<name>`.'
-    - pattern: '^\s*(grep|rg|ripgrep|ag|ack)\s+'
-      tool: grep
-      message: 'Use the `grep` tool instead of grep/rg/ag/ack. Pass {"pattern":"TODO","path":"src","i":"Searching TODO in src"}; a directory `path` already searches recursively and `.gitignore` is respected. Drop -n, -H, -r and -i: use "case":false for -i, and move an --include glob into `path`, e.g. "src/**/*.ts".'
-    - pattern: '^\s*(find|fd|locate)\s+.*(-name|-iname|-type|--type|-glob)'
-      tool: glob
-      message: 'Use the `glob` tool instead of find/fd. Pass the pattern as `path`: {"path":"src/**/*.ts","i":"Listing TS files"}. Convert -name "*.ts" to "**/*.ts", keep -type f implicit, and pass "gitignore":false to include ignored files.'
-    - pattern: '^\s*sed\s+(-i|--in-place)'
-      tool: edit
-      message: 'Use the `edit` tool instead of sed -i. Follow its active schema: use `path`, `old_string` and `new_string`, or a hashline `input` patch.'
-    - pattern: '^\s*perl\s+.*-[pn]?i'
-      tool: edit
-      message: 'Use the `edit` tool instead of perl -i. Follow its active schema: use `path`, `old_string` and `new_string`, or a hashline `input` patch.'
-    - pattern: '^\s*awk\s+.*-i\s+inplace'
-      tool: edit
-      message: 'Use the `edit` tool instead of awk -i inplace. Follow its active schema: use `path`, `old_string` and `new_string`, or a hashline `input` patch.'
-    - pattern: '^\s*(?:(?:echo|printf)\s+|cat\s*<<|cat(?=\s+(?:\d+|&)?>)\s+)(?:(?:\\[\s\S]|\$\((?:[^()"''`]|"[^"]*"|''[^'']*''|`[^`]*`|\([^()]*\))*\)|\$\{[^{}]*\}|`[^`]*`|\$(?!\((?:[^()"''`]|"[^"]*"|''[^'']*''|`[^`]*`|\([^()]*\))*\)|\{[^{}]*\})|`(?![^`]*`)|[^"''>;&|\n\\$`]|(?<=[<>])&|(?<![<>])&(?=>)|(?<=(?:^|\s)[02-9])>{1,2}\|?|"[^"]*"|''[^'']*'')|(?<!\||>|(?:^|\s)[02-9])>{1,2}\|?\s*(?:"/dev/(?:null|tty|stdout|stderr)"|''/dev/(?:null|tty|stdout|stderr)''|/dev/(?:null|tty|stdout|stderr))(?=[\s;&|]|$))*(?<!\||>|(?:^|\s)[02-9])>{1,2}\|?\s*(?!(?:"/dev/(?:null|tty|stdout|stderr)"|''/dev/(?:null|tty|stdout|stderr)''|/dev/(?:null|tty|stdout|stderr))(?:[\s;&|]|$))[$\w./~"''-]'
-      tool: write
-      message: 'Use `write` with {"path":"notes.txt","content":"full file text","i":"Writing notes.txt"}. It returns a receipt. To append, use `edit` with its active schema.'
-    - pattern: '^\s*nohup\s+|(?<!&)\&\s*$'
-      tool: bash
-      message: 'Use `bash` with `name` instead of nohup or background shell syntax so the service stays observable and managed.'
-    - pattern: '^\s*(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:dev|start)(?:\s|$)|(?:vite|next\s+dev|nuxt\s+dev|nodemon|lldb|gdb|tail\b[^;&|\n]*\s(?:-[A-Za-z0-9]*[fF][A-Za-z0-9]*|--follow(?:=\S*)?)(?=\s|;|&|\||$))(?=\s|;|&|\||$)|docker\s+compose\s+up(?!.*(?:\s-d(?:\s|$)|--detach))(?:\s|$))'
-      tool: bash
-      message: 'Use `bash` with `name` for services, watchers, and debuggers; inspect with `read proc://<name>`.'
-    - pattern: '^\s*(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?\S+|cargo\s+watch|watchexec|pytest|vitest|jest|tsc)(?:.|\n)*(?:--watch|-w)(?:\s|$)'
-      tool: bash
-      message: 'Use `bash` with `name` for watch mode so its output, input, and lifecycle stay managed.'
-    - pattern: '^\s*sed\s+(?:(?:-n|--quiet|--silent|-r|-E|-u|-s|-e)\s+)+(?:''|\")?(?:(?:\d+|\$)(?:,(?:\d+|\$))?)?p(?:\s*;\s*(?:(?:\d+|\$)(?:,(?:\d+|\$))?)?p)*(?:''|\")?(?=\s+\S)'
-      tool: read
-      message: 'Use the `read` tool with a line range (path:START-END) instead of `sed -n`; it returns numbered lines and keeps the call visible.'
-    - pattern: '^\s*(?:curl\s+(?:-[sSLfq]+\s+|--(?:silent|show-error|location|fail|quiet)\s+)*[''"]?https?://\S+?[''"]?|wget\s+(?:-q\s+)?-q?O\s*-\s+[''"]?https?://\S+?[''"]?)\s*$'
-      tool: read
-      message: 'Use the `read` tool on the URL; it returns reader text instead of raw HTML (append :raw for the original).'
 bash:
   patterns:
     - match: "*.ssh/*"
@@ -531,7 +488,7 @@ retry:
     commit:
       - neuralwatt/gemma-4-31b:low
     advisor:
-      - neuralwatt/deepseek-v4.1-flash:low
+      - neuralwatt/qwen3.6-35b:high
     vision:
       - neuralwatt/gemma-4-31b:off
     # No judge chain: omp's judgment path never reads retry.fallbackChains, and it
