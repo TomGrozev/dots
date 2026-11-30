@@ -31,6 +31,14 @@ otherwise decide, state the assumption, and batch into one `ask`.
   crypto, secrets, permissions → `security-reviewer`; `task` lists the rest.
 - Workers start blank: name the skill instead of pasting it, answer what it would ask the user,
   decide first, scope the files, and ask for `file:line` conclusions, about 1.5k tokens.
+- Size each brief to one seam a worker finishes in about 30 requests: half the soft budget
+  (`task.softRequestBudget`, 60), past which it stops part done. One seam is about 3 files or
+  150 changed lines with one test file, or one question. Several design items, a change plus a
+  test move, or "then" steps make several briefs: parallel slices owning their own files, or a
+  chain when one needs another's output. A brief that needs more than 1.5k tokens is too big.
+- Example split: "add a hook helper, move the vendor code behind it, stage it in the builder,
+  move its tests" is three briefs: helper and call sites, vendor hooks and builder staging, then
+  tests once both land.
 - Results arrive on their own: do other work after a dispatch, then end the turn; no polling.
   One `wait` is fine when blocked or awaiting the user. Read one field of a result.
 - Example check: "Does `config.yml` set `personality`?" One grep answers it, so run it.
