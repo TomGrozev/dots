@@ -223,12 +223,20 @@ fi
 # omp's in-process auto-update would try to write its read-only install; turn
 # it off for this run only (the user's config.yml keeps update.auto as they set
 # it). omp_host_update above covers updates from the host side instead.
+#
+# Shared MCP servers are off for the same reason the daemon cannot serve them
+# here: the daemon is one long-lived process started by whichever session came
+# first, and it keeps that session's mount namespace. A later session's cwd
+# bind, or a home alias like ~/the-g-house that the tmpfs home does not carry,
+# is missing there, so the daemon's spawn fails with "spawnRaw /bin/sh: ENOENT".
+# Private servers spawn in this session's own namespace, where the cwd bind
+# exists.
 overlay=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-config.XXXXXX") || {
   warn "cannot create the sandbox config overlay"
   exit 1
 }
 cleanup_paths+=("$overlay")
-printf 'update:\n  auto: false\n' >"$overlay"
+printf 'update:\n  auto: false\nmcp:\n  shared: false\n' >"$overlay"
 
 extra_socket=$(env -u GNUPGHOME gpgconf --list-dirs agent-extra-socket 2>/dev/null) || extra_socket=""
 
