@@ -54,15 +54,20 @@ function cstring(value: string): Buffer {
 /**
  * Write `env` into the process's real environment. Bun's `process.env` writes
  * do not reach the environment Rust/native code and spawned native children
- * read, so this uses libc directly. Returns an idempotent restore for tests.
+ * read, so this uses libc directly. A key mapped to `undefined` is unset, which
+ * clears an ambient override (tests use it; a grant only sets keys). Returns an
+ * idempotent restore for tests.
  */
-export function applyNativeEnv(env: Record<string, string>): () => void {
+export function applyNativeEnv(env: Record<string, string | undefined>): () => void {
 	const symbols = nativeLibc();
 	const previous = new Map<string, string | null>();
 	for (const key of Object.keys(env)) previous.set(key, symbols.getenv(cstring(key)));
 
 	const write = (): void => {
-		for (const [key, value] of Object.entries(env)) symbols.setenv(cstring(key), cstring(value), 1);
+		for (const [key, value] of Object.entries(env)) {
+			if (value === undefined) symbols.unsetenv(cstring(key));
+			else symbols.setenv(cstring(key), cstring(value), 1);
+		}
 	};
 	const restore = (): void => {
 		for (const [key, value] of previous) {

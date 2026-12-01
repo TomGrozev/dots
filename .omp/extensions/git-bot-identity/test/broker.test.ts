@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBroker, parseBrokerArgs, type BrokerHandle } from "../broker";
 import { request } from "./grant-probe";
+import { configPairs, makeCredsDir, stubSpawn, writeCredsConfig } from "./helpers";
 
 const BASE = {
 	name: "MyProject Agent",
@@ -24,9 +25,9 @@ let socketDir: string;
 let broker: BrokerHandle | null;
 
 beforeEach(() => {
-	credsDir = mkdtempSync(join(tmpdir(), "gbi-broker-creds-"));
-	viewDir = mkdtempSync(join(tmpdir(), "gbi-broker-view-"));
-	socketDir = mkdtempSync(join(tmpdir(), "gbi-broker-sock-"));
+	credsDir = makeCredsDir("gbi-broker-creds-");
+	viewDir = makeCredsDir("gbi-broker-view-");
+	socketDir = makeCredsDir("gbi-broker-sock-");
 	broker = null;
 });
 
@@ -38,31 +39,16 @@ afterEach(() => {
 	rmSync(socketDir, { recursive: true, force: true });
 });
 
-/** A config with humanName/noreply and signingKey needs no subprocess at all. */
-function writeConfig(overrides: Record<string, unknown> = {}): void {
-	writeFileSync(join(credsDir, "config.json"), JSON.stringify({ ...BASE, ...overrides }));
-}
-
 async function startBroker(): Promise<BrokerHandle> {
-	// The fake spawn throws if called: this config must not need git or gpg.
+	// This config must not need git or gpg: any subprocess is a bug.
 	const handle = await createBroker({
 		socket: join(socketDir, "grant.sock"),
 		credsDir,
 		viewDir,
-		spawn: async () => {
-			throw new Error("unexpected subprocess");
-		},
+		spawn: stubSpawn({}),
 	});
 	broker = handle;
 	return handle;
-}
-
-function configPairs(env: Record<string, string>): Array<[string, string]> {
-	const count = Number(env.GIT_CONFIG_COUNT);
-	return Array.from({ length: count }, (_, i) => [
-		env[`GIT_CONFIG_KEY_${i}`] as string,
-		env[`GIT_CONFIG_VALUE_${i}`] as string,
-	]);
 }
 
 function assertNoCredsDirPath(env: Record<string, string>): void {
@@ -73,7 +59,7 @@ function assertNoCredsDirPath(env: Record<string, string>): void {
 
 describe("broker", () => {
 	test("binds a 0600 socket and answers read with view-dir paths", async () => {
-		writeConfig();
+		writeCredsConfig(credsDir, BASE);
 		const handle = await startBroker();
 		expect(statSync(handle.socketPath).mode & 0o777).toBe(0o600);
 
@@ -89,7 +75,7 @@ describe("broker", () => {
 	});
 
 	test("answers write with host-installed hooks and view-dir signing paths", async () => {
-		writeConfig();
+		writeCredsConfig(credsDir, BASE);
 		const handle = await startBroker();
 
 		const reply = await request(handle.socketPath, "GET write");
@@ -107,7 +93,7 @@ describe("broker", () => {
 	});
 
 	test("answers native with a no-PAT commit env using view paths", async () => {
-		writeConfig();
+		writeCredsConfig(credsDir, BASE);
 		const handle = await startBroker();
 
 		const reply = await request(handle.socketPath, "GET native");
@@ -121,13 +107,13 @@ describe("broker", () => {
 	});
 
 	test("re-reads config.json so a rotated token applies without a restart", async () => {
-		writeConfig();
+		writeCredsConfig(credsDir, BASE);
 		const handle = await startBroker();
 		const first = await request(handle.socketPath, "GET read");
 		expect((first.env as Record<string, string>).GH_TOKEN).toBe(BASE.token);
 
 		// A different length changes the size stamp even if mtime repeats.
-		writeConfig({ token: "github_pat_brokertoken_rotated" });
+		writeCredsConfig(credsDir, BASE, { token: "github_pat_brokertoken_rotated" });
 		const second = await request(handle.socketPath, "GET read");
 		expect((second.env as Record<string, string>).GH_TOKEN).toBe("github_pat_brokertoken_rotated");
 	});

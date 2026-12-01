@@ -60,13 +60,26 @@ function fakeTokenBinary(name: string): string {
 	return p;
 }
 
+/**
+ * Environment for a shim child: this omp session's env with no ambient GitHub
+ * credential, so a local/refused exec is observably credential-free. Bakes in
+ * no grant channel either; a test supplies exactly what it exercises.
+ */
+function shimChildEnv(extra: Record<string, string | undefined> = {}): Record<string, string | undefined> {
+	const child: Record<string, string | undefined> = { ...process.env, GBI_GRANT_SOCK: "", GBI_IN_SHIM: "", ...extra };
+	for (const key of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "SIGNING_KEY", "GIT_BOT_COAUTHOR"]) {
+		delete child[key];
+	}
+	return child;
+}
+
 async function run(argv: string[], env?: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
 	// This omp session neutralizes its own env and exports a GBI_GRANT_SOCK;
 	// clear it (and the re-entry flag) so each test supplies exactly its channel.
 	const proc = Bun.spawn(argv, {
 		stdout: "pipe",
 		stderr: "pipe",
-		env: { ...process.env, GBI_GRANT_SOCK: "", GBI_IN_SHIM: "", ...env },
+		env: shimChildEnv(env),
 	});
 	const readAll = async (s: ReadableStream<Uint8Array> | null) => (s ? new Response(s).text() : Promise.resolve(""));
 	const [stdout, stderr] = await Promise.all([readAll(proc.stdout), readAll(proc.stderr)]);
@@ -267,7 +280,7 @@ describe("git class boundaries", () => {
 		}
 	});
 
-	test("read subcommands request the read grant; annotated tag flips to write", async () => {
+	test("only remote-reading subcommands request a read grant; local ones request nothing", async () => {
 		const { seen, resolver } = recordingResolver();
 		const server = getGrantServer(dir, resolver);
 		const { shimDir } = installShim(dir, {
@@ -275,19 +288,39 @@ describe("git class boundaries", () => {
 			gh: fakeBinary("fake-gh"),
 			runtime: process.execPath,
 		});
-		for (const args of [["status"], ["diff"], ["log", "--oneline"], ["fetch"], ["tag"], ["tag", "-l"]]) {
+		for (const args of [["fetch"], ["fetch", "origin"], ["ls-remote"], ["ls-remote", "origin"]]) {
 			seen.length = 0;
 			const res = await run([join(shimDir, "git"), ...args], { GBI_GRANT_SOCK: server.socketPath });
 			expect(seen).toEqual(["read"]);
 			expect(res.stdout).toContain("TOKEN=granted-read");
 		}
+		for (const args of [
+			["status"],
+			["diff"],
+			["log", "--oneline"],
+			["tag"],
+			["tag", "-l"],
+			["ls-files"],
+			["rev-parse", "HEAD"],
+			["branch", "-a"],
+			["config", "--get", "user.name"],
+			["show-ref"],
+			["grep", "needle"],
+		]) {
+			seen.length = 0;
+			const res = await run([join(shimDir, "git"), ...args], { GBI_GRANT_SOCK: server.socketPath });
+			expect(res.code).toBe(0);
+			expect(seen).toEqual([]);
+			expect(res.stdout).toContain("TOKEN=unset");
+		}
+		// Tag creation needs the bot identity + signing key, so it is a write.
 		seen.length = 0;
 		const signed = await run([join(shimDir, "git"), "tag", "-s", "v1", "-m", "x"], { GBI_GRANT_SOCK: server.socketPath });
 		expect(seen).toEqual(["write"]);
 		expect(signed.stdout).toContain("TOKEN=granted-write");
 	});
 
-	test("git --version, -h/--help and an empty subcommand classify as read", async () => {
+	test("git --version, -h/--help and an empty subcommand run locally without a grant", async () => {
 		const { seen, resolver } = recordingResolver();
 		const server = getGrantServer(dir, resolver);
 		const { shimDir } = installShim(dir, {
@@ -295,10 +328,12 @@ describe("git class boundaries", () => {
 			gh: fakeBinary("fake-gh"),
 			runtime: process.execPath,
 		});
-		for (const args of [["--version"], ["-h"], ["--help"], []]) {
+		for (const args of [["--version"], ["-h"], ["--help"], ["help"], []]) {
 			seen.length = 0;
-			await run([join(shimDir, "git"), ...args], { GBI_GRANT_SOCK: server.socketPath });
-			expect(seen).toEqual(["read"]);
+			const res = await run([join(shimDir, "git"), ...args], { GBI_GRANT_SOCK: server.socketPath });
+			expect(res.code).toBe(0);
+			expect(seen).toEqual([]);
+			expect(res.stdout).toContain("TOKEN=unset");
 		}
 	});
 });
@@ -423,7 +458,7 @@ describe("gh classification", () => {
 });
 
 describe("shim argv-driven grants (end to end)", () => {
-	test("git status gets the read env and git commit gets the write env", async () => {
+	test("git fetch gets the read env and git commit gets the write env", async () => {
 		const server = getGrantServer(dir, READ_WRITE_RESOLVER);
 		const fakeGit = fakeTokenBinary("fake-git");
 		const fakeGh = fakeTokenBinary("fake-gh");
@@ -431,11 +466,11 @@ describe("shim argv-driven grants (end to end)", () => {
 		const env = { GBI_GRANT_SOCK: server.socketPath };
 
 		// Read-class argv → transport-only grant.
-		const read = await runSh("git status", shimDir, env);
+		const read = await runSh("git fetch", shimDir, env);
 		expect(read.code).toBe(0);
 		expect(read.stdout).toContain("TOKEN=transport-only");
 		expect(read.stdout).toContain("SIGNING=unset");
-		expect(read.stdout).toContain("ARGS=status");
+		expect(read.stdout).toContain("ARGS=fetch");
 
 		// Write-class argv → full creds + signing.
 		const write = await runSh('git commit -m "x"', shimDir, env);
@@ -510,7 +545,7 @@ describe("shim argv-driven grants (end to end)", () => {
 		const runtime = fakeRuntime(record);
 		const { shimDir } = installShim(dir, { git: fakeTokenBinary("fake-git"), gh: fakeBinary("fake-gh"), runtime });
 
-		await runSh("git diff", shimDir, { GBI_GRANT_SOCK: server.socketPath, RECORD: record, REAL_BUN: process.execPath });
+		await runSh("git fetch", shimDir, { GBI_GRANT_SOCK: server.socketPath, RECORD: record, REAL_BUN: process.execPath });
 		expect(readFileSync(record, "utf8")).toContain("GBI_GRANT_MODE=read");
 	});
 
@@ -669,7 +704,7 @@ describe("stale-state sweep", () => {
 		}
 	});
 
-	test("removes a shim dir with its dead socket and keeps the legacy dir for a live one", async () => {
+	test("removes a shim dir with its dead socket and ignores the legacy shared dir", async () => {
 		writeFileSync(join(dir, "grant-99999.sock"), "");
 		mkdirSync(join(dir, "shim-99999"));
 		mkdirSync(join(dir, "shim"));
@@ -678,23 +713,8 @@ describe("stale-state sweep", () => {
 
 		expect(existsSync(join(dir, "shim-99999"))).toBe(false);
 		expect(existsSync(join(dir, "grant-99999.sock"))).toBe(false);
-		// No other live socket, so the legacy shared dir goes too.
-		expect(existsSync(join(dir, "shim"))).toBe(false);
-
-		mkdirSync(join(dir, "shim"));
-		writeFileSync(join(dir, "grant-99998.sock"), "");
-		await sweepStaleShimState(dir, live, pastGrace);
+		// The legacy shared dir is not this code's state to delete.
 		expect(existsSync(join(dir, "shim"))).toBe(true);
-	});
-
-	test("drops the legacy shim dir once no other process holds a live socket", async () => {
-		writeFileSync(join(dir, "grant-99999.sock"), "");
-		writeFileSync(join(dir, `grant-${instanceId()}.sock`), "");
-		mkdirSync(join(dir, "shim"));
-
-		await sweepStaleShimState(dir, dead, pastGrace);
-
-		expect(existsSync(join(dir, "shim"))).toBe(false);
 	});
 
 	test("never removes this process's own entries", async () => {

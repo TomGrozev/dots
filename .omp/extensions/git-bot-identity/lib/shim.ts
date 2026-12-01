@@ -7,15 +7,16 @@
  * past leading options (`git -c k=v diff`, `gh -R o/r pr view`), then assigns one
  * of FOUR classes:
  *
- *  - read (`git status`, `gh pr view`): asks the grant server for the bot's
- *    transport env. A refused read still execs the real binary under the neutral
- *    env — public reads keep working.
+ *  - read (`git fetch`, `gh pr view`): may contact the network, so it asks the
+ *    grant server for the bot's transport env. A refused read still execs the
+ *    real binary under the neutral env, so public reads keep working.
  *  - write (`git push`, `git commit`, `gh pr create`): asks the grant server for
  *    full bot credentials + signing. A refused write prints the reason and
  *    exits 1.
- *  - local (`git add`, `git rebase`): never contacts a remote, so it needs no
- *    credentials — it execs the real binary under the neutral env with NO grant
- *    request (no socket round-trip). See GIT_LOCAL_ALLOWLIST.
+ *  - local (`git status`, `git add`): never contacts a remote and never authors
+ *    a commit, so it needs no credentials. It execs the real binary under the
+ *    neutral env with NO grant request (no socket round-trip, no runtime boot).
+ *    See GIT_LOCAL_ALLOWLIST.
  *  - refuse (`gh auth token`, `gh auth switch`): a `gh auth` verb other than
  *    `status` (see GH_AUTH_READ_VERBS). It would read, switch or install a
  *    GitHub credential, which the agent must never do. Prints the block message
@@ -24,12 +25,14 @@
  *
  * The shim runs the checked-in grant client (lib/grant-client.ts) as a plain bun
  * instance, `BUN_BE_BUN=1 "$RUNTIME" "$CLIENT"`, where RUNTIME is
- * `process.execPath`. On success it evals the client's exported env, unsets the
- * socket, and execs the real binary with that env (incl. the real PATH).
+ * `process.execPath`. On success (exit 0) it evals the client's exported env,
+ * unsets the socket, and execs the real binary with that env (incl. the real
+ * PATH). On failure the client has printed one `GBIERR `-prefixed line on
+ * stdout; the shim strips the prefix and prints it, so no temp file or stderr
+ * capture is involved.
  *
  * The token travels only over the socket and through this shell's in-process
  * variables: never argv, never disk, never stdout.
- *
  * Sub-invocations (hooks, `rebase --exec`, merge drivers, aliases) inherit the
  * env the shim exec'd with — the neutral env for a local/refused call, the
  * granted env for a granted one — and any nested git/gh re-enters this shim and
@@ -58,28 +61,36 @@ import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync, type Dirent } 
 import { isAbsolute, join, relative, sep } from "node:path";
 import { connect } from "node:net";
 import { evalGuidance } from "./guidance";
+import { GRANT_ERROR_PREFIX } from "./grant-protocol";
 
-/** git subcommands treated as read-only (passed through to the real binary).
- * Coarse and deliberately not exhaustive — see the header comment. */
-export const GIT_READ_ALLOWLIST = [
-	"status", "log", "diff", "show", "fetch", "ls-remote", "ls-files",
-	"rev-parse", "branch", "describe", "cat-file", "blame", "remote", "config",
-	"tag", "shortlog", "for-each-ref", "symbolic-ref", "version", "help",
-	"rev-list", "show-ref", "whatchanged", "grep", "reflog",
-];
+/** git subcommands that may contact a remote and therefore need the bot's
+ * transport grant. Everything else that cannot reach the network is local (see
+ * GIT_LOCAL_ALLOWLIST). Coarse and deliberately not exhaustive. */
+export const GIT_READ_ALLOWLIST = ["fetch", "ls-remote"];
 
 /** git subcommands run under the neutral env with NO grant request: they never
- * contact a remote and never author a commit, so they need no credentials.
+ * contact a remote and never author a commit, so they need no credentials and
+ * must not pay a runtime boot or receive the PAT. This includes the frequent
+ * inspection commands (`status`, `log`, `diff`, ...) and bare `git`, `-h`,
+ * `--version` (no subcommand), which is why those classify as local rather than
+ * read. A `.git/config` exec vector fired by one of these (e.g.
+ * `core.fsmonitor`) then runs without credentials; the granted env separately
+ * pins `core.fsmonitor=false` and the other hardening keys.
+ *
  * Commit-creating commands (`commit`, `commit-tree`, `merge`, `rebase`,
  * `cherry-pick`, `revert`, `am`, `notes`, `stash`) are deliberately absent:
  * under the neutral env they have no author identity and no signing key, so
- * they must take the write grant to produce signed bot commits. `tag` is read,
- * not local — it is mostly a listing, and its annotated/signed *creation* forms
- * are reclassified as write (see gitClassify). */
+ * they must take the write grant to produce signed bot commits. `tag` is local
+ * for its listing forms; its annotated/signed *creation* forms are reclassified
+ * as write (see gitClassify). */
 export const GIT_LOCAL_ALLOWLIST = [
 	"add", "restore", "switch", "checkout", "reset", "mv", "rm", "init",
 	"clean", "worktree", "apply", "update-index", "read-tree", "write-tree",
 	"gc", "prune", "maintenance", "sparse-checkout", "bisect",
+	"status", "log", "diff", "show", "ls-files", "rev-parse", "branch",
+	"describe", "cat-file", "blame", "remote", "config", "tag", "shortlog",
+	"for-each-ref", "symbolic-ref", "version", "help", "rev-list",
+	"show-ref", "whatchanged", "grep", "reflog",
 ];
 
 /** gh top-level subcommands treated as read-only. `api` is absent: it is read
@@ -128,8 +139,6 @@ interface ShimRealBinaries {
 interface ShimInstall {
 	/** Absolute path to the directory holding the generated git/gh wrappers. */
 	shimDir: string;
-	/** Absolute path to the checked-in grant-client script the shim runs. */
-	grantClientPath: string;
 }
 
 /** Single-quote a string for POSIX sh. */
@@ -151,12 +160,12 @@ function casePattern(words: readonly string[]): string {
 function gitClassify(): string {
 	return `MODE=write
 case "$SUB" in
-  "") MODE=read;;
+  "") MODE=local;;
   ${casePattern(GIT_READ_ALLOWLIST)}) MODE=read;;
   ${casePattern(GIT_LOCAL_ALLOWLIST)}) MODE=local;;
 esac
 # An annotated/signed tag needs the bot identity + signing key, so it is a
-# write even though a plain \`git tag\` listing is a read.
+# write even though a plain \`git tag\` listing is local.
 if [ "$SUB" = tag ]; then
   for a do
     case "$a" in
@@ -224,6 +233,7 @@ REALBIN=${shQuote(realBinary)}
 RUNTIME=${shQuote(runtime)}
 CLIENT=${shQuote(GRANT_CLIENT_PATH)}
 AUTHBLOCK=${shQuote(GH_AUTH_BLOCK_MESSAGE)}
+CLIENTERR=${shQuote(GRANT_ERROR_PREFIX)}
 # A child must never resolve git/gh back to this shim: strip the shim dir from
 # PATH for the client (and, via the grant env, the real binary gets the real PATH).
 SAFEPATH=""
@@ -283,37 +293,37 @@ if [ -n "$NOREASON" ]; then
   printf '%s\\n' "$NOREASON" >&2
   exit 1
 fi
-# Ask the in-process grant server. The client gets the socket + mode in its own
-# env and a PATH with the shim dir stripped; on success its stdout is the env to
-# eval. Its stderr carries a refusal reason (or the unreachable message),
-# captured for a write block.
-ERRFILE=$(mktemp "\${TMPDIR:-/tmp}/gbi-grant-err.XXXXXX" 2>/dev/null)
-if [ -n "$ERRFILE" ]; then
-  if GRANT=$(GBI_IN_SHIM=1 BUN_BE_BUN=1 GBI_GRANT_MODE="$MODE" GBI_GRANT_SOCK="$GBI_GRANT_SOCK" PATH="$SAFEPATH" "$RUNTIME" "$CLIENT" 2>"$ERRFILE"); then
-    rm -f "$ERRFILE"
-    eval "$GRANT"
-    unset GBI_GRANT_SOCK
-    exec "$REALBIN" "$@"
-  fi
-  # A refused read still runs: public reads must keep working.
-  if [ "$MODE" = read ]; then
-    rm -f "$ERRFILE"
-    exec "$REALBIN" "$@"
-  fi
-  if [ -s "$ERRFILE" ]; then
-    cat "$ERRFILE" >&2
-  else
-    cat "$SHIMDIR/GUIDANCE.txt" >&2
-  fi
-  rm -f "$ERRFILE"
-  exit 1
+# Ask the grant server. The client gets the socket + mode in its own env and a
+# PATH with the shim dir stripped; on success (exit 0) its stdout is the env to
+# eval. On failure it prints one GBIERR-prefixed line on stdout, which is
+# stripped and reprinted; a refusal is never eval'd.
+if OUT=$(GBI_IN_SHIM=1 BUN_BE_BUN=1 GBI_GRANT_MODE="$MODE" GBI_GRANT_SOCK="$GBI_GRANT_SOCK" PATH="$SAFEPATH" "$RUNTIME" "$CLIENT" 2>&1); then
+  eval "$OUT"
+  unset GBI_GRANT_SOCK
+  exec "$REALBIN" "$@"
 fi
-# mktemp unavailable: a read still runs under the neutral env; a write fails
-# closed with guidance.
+# A refused read still runs: public reads must keep working.
 if [ "$MODE" = read ]; then
   exec "$REALBIN" "$@"
 fi
-cat "$SHIMDIR/GUIDANCE.txt" >&2
+REASON=""
+NL='
+'
+REST="$OUT"
+while [ -n "$REST" ]; do
+  case "$REST" in
+    *"$NL"*) line="\${REST%%"$NL"*}"; REST="\${REST#*"$NL"}";;
+    *) line="$REST"; REST="";;
+  esac
+  case "$line" in
+    "$CLIENTERR"*) REASON="\${REASON:+\$REASON\$NL}\${line#"$CLIENTERR"}";;
+  esac
+done
+if [ -n "$REASON" ]; then
+  printf '%s\\n' "$REASON" >&2
+else
+  cat "$SHIMDIR/GUIDANCE.txt" >&2
+fi
 exit 1
 `;
 }
@@ -380,21 +390,20 @@ export function installShim(dir: string, real: ShimRealBinaries, id: string | nu
 	writeFileSync(join(shimDir, "GUIDANCE.txt"), evalGuidance(), { mode: 0o600 });
 	writeFileSync(join(shimDir, "git"), buildScript(real.git, shimDir, real.runtime, gitClassify()), { mode: 0o755 });
 	writeFileSync(join(shimDir, "gh"), buildScript(real.gh, shimDir, real.runtime, ghClassify()), { mode: 0o755 });
-	return { shimDir, grantClientPath: GRANT_CLIENT_PATH };
+	return { shimDir };
 }
 
 /** Matches a per-process shim dir or grant socket name under the creds dir. */
 const SHIM_STATE_RE = /^(?:grant-([\w-]+)\.sock|shim-([\w-]+))$/;
 
-/** A PATH entry that is a shim dir (per-process `shim-<pid>` or the legacy
- * shared `shim`) under `credsDir`. Used to keep a shim dir out of the real
- * PATH — resolving git/gh through it would point a wrapper's REALBIN at
- * itself. */
+/** A PATH entry that is a per-process shim dir (`shim-<pid>`) under
+ * `credsDir`. Used to keep a shim dir out of the real PATH; resolving git/gh
+ * through it would point a wrapper's REALBIN at itself. */
 export function isShimPathEntry(credsDir: string, entry: string): boolean {
 	if (entry === "") return false;
 	const rel = relative(credsDir, entry);
 	if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
-	return /^shim(-[\w-]+)?$/.test(rel);
+	return /^shim-[\w-]+$/.test(rel);
 }
 
 /**
@@ -442,16 +451,30 @@ export function defaultProbeGrantSocket(socketPath: string): Promise<GrantSocket
 }
 
 /**
+ * Registry key for the per-process sweep memo. The default sweep runs on every
+ * bind (new session, subagent), but its answer cannot change usefully within
+ * one process; a `Symbol.for` set of swept dirs lets later binds skip it.
+ * Calls that inject a probe (tests) are never memoized.
+ */
+const SWEEP_KEY = Symbol.for("omp.git-bot-identity.sweep-done");
+
+function sweptDirs(): Set<string> {
+	const g = globalThis as unknown as Record<symbol, Set<string> | undefined>;
+	let done = g[SWEEP_KEY];
+	if (done === undefined) {
+		done = new Set<string>();
+		g[SWEEP_KEY] = done;
+	}
+	return done;
+}
+
+/**
  * Remove stale per-process state under `credsDir`: `grant-<pid>.sock` and
- * `shim-<pid>/` entries whose socket no longer accepts a connection, plus the
- * legacy shared `shim/` dir from before per-process dirs. This process's own
- * entries are never removed. A socket that fails to connect is removed only
- * once its mtime is older than `graceMs`, so a starting process's bind is not
- * swept; a `shim-<pid>/` dir follows its own mtime on the same rule.
- *
- * The legacy dir goes only once no other process holds a live grant socket: a
- * process still running the pre-per-process code has `shim/` on its PATH, and
- * removing it would silently route that session's git past the shim.
+ * `shim-<pid>/` entries whose socket no longer accepts a connection. This
+ * process's own entries are never removed. A socket that fails to connect is
+ * removed only once its mtime is older than `graceMs`, so a starting process's
+ * bind is not swept; a `shim-<pid>/` dir follows its own mtime on the same rule.
+ * All sockets are probed in parallel against one grace deadline.
  */
 export async function sweepStaleShimState(
 	dir: string,
@@ -459,6 +482,11 @@ export async function sweepStaleShimState(
 	now: () => number = Date.now,
 	graceMs: number = SWEEP_GRACE_MS,
 ): Promise<void> {
+	if (probe === defaultProbeGrantSocket) {
+		const swept = sweptDirs();
+		if (swept.has(dir)) return;
+		swept.add(dir);
+	}
 	let entries: Dirent[];
 	try {
 		entries = readdirSync(dir, { withFileTypes: true });
@@ -466,14 +494,6 @@ export async function sweepStaleShimState(
 		return;
 	}
 	const at = now();
-	const probes = new Map<string, GrantSocketProbe>();
-	const probeOnce = async (socketPath: string): Promise<GrantSocketProbe> => {
-		const cached = probes.get(socketPath);
-		if (cached !== undefined) return cached;
-		const result = await probe(socketPath);
-		probes.set(socketPath, result);
-		return result;
-	};
 	// A path that vanished mid-sweep is not old *enough* to prove anything;
 	// removing it is already a no-op, so err on keeping.
 	const olderThanGrace = (p: string): boolean => {
@@ -483,7 +503,8 @@ export async function sweepStaleShimState(
 			return false;
 		}
 	};
-	let otherLiveSocket = false;
+	const grantEntries: string[] = [];
+	const shimEntries: { path: string; socketPath: string | null }[] = [];
 	for (const entry of entries) {
 		const match = SHIM_STATE_RE.exec(entry.name);
 		if (!match) continue;
@@ -491,22 +512,35 @@ export async function sweepStaleShimState(
 		if (id === instanceId()) continue;
 		const path = join(dir, entry.name);
 		if (match[1] !== undefined) {
-			const result = await probeOnce(path);
-			if (result === "live") otherLiveSocket = true;
-			else if (result === "dead" && olderThanGrace(path)) rmSync(path, { force: true });
+			grantEntries.push(path);
 			continue;
 		}
 		// shim-<pid>/: live when its matching grant socket probes live.
-		let result: GrantSocketProbe;
+		const socketPath = join(dir, `grant-${id}.sock`);
+		let present = false;
 		try {
-			statSync(join(dir, `grant-${id}.sock`));
-			result = await probeOnce(join(dir, `grant-${id}.sock`));
+			statSync(socketPath);
+			present = true;
 		} catch {
-			result = "dead";
+			// No socket for this dir: it is dead.
 		}
-		if (result === "dead" && olderThanGrace(path)) rmSync(path, { recursive: true, force: true });
+		shimEntries.push({ path, socketPath: present ? socketPath : null });
 	}
-	if (!otherLiveSocket) rmSync(join(dir, "shim"), { recursive: true, force: true });
+	const socketPaths = new Set<string>(grantEntries);
+	for (const entry of shimEntries) if (entry.socketPath !== null) socketPaths.add(entry.socketPath);
+	const probes = new Map<string, GrantSocketProbe>();
+	await Promise.all(
+		[...socketPaths].map(async socketPath => {
+			probes.set(socketPath, await probe(socketPath));
+		}),
+	);
+	for (const path of grantEntries) {
+		if ((probes.get(path) ?? "dead") === "dead" && olderThanGrace(path)) rmSync(path, { force: true });
+	}
+	for (const entry of shimEntries) {
+		const result = entry.socketPath === null ? "dead" : (probes.get(entry.socketPath) ?? "dead");
+		if (result === "dead" && olderThanGrace(entry.path)) rmSync(entry.path, { recursive: true, force: true });
+	}
 }
 
 /** Remove this process's shim dir and its grant socket. */

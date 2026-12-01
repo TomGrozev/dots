@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBotEnv, installCoauthorHook, botConfigDir, type BotEnvConfig } from "../lib/env";
@@ -115,6 +115,36 @@ describe("buildBotEnv", () => {
 		const env = buildBotEnv(CONFIG);
 		expect(env.GH_TOKEN).toBe("github_pat_testtoken");
 		expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+	});
+});
+
+describe("hardening against a hostile repo", () => {
+	test("a granted env does not run a .git/config core.fsmonitor script", () => {
+		// Ambient GIT_* overrides are excluded so only the env under test speaks.
+		const clean: Record<string, string> = {};
+		for (const [key, value] of Object.entries(process.env)) {
+			if (value !== undefined && key !== "GNUPGHOME" && !key.startsWith("GIT_")) clean[key] = value;
+		}
+		const repo = mkdtempSync(join(botDirTemp, "repo-"));
+		const marker = join(botDirTemp, "fsmonitor-ran");
+		const hook = join(repo, "fsmonitor.sh");
+		writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\nexit 0\n`, { mode: 0o755 });
+		const status = (env: Record<string, string>) =>
+			Bun.spawnSync(["git", "-C", repo, "status", "--porcelain"], { env, stdout: "pipe", stderr: "pipe" });
+
+		expect(Bun.spawnSync(["git", "init", "-q", repo], { env: clean }).exitCode).toBe(0);
+		expect(Bun.spawnSync(["git", "-C", repo, "config", "core.fsmonitor", hook], { env: clean }).exitCode).toBe(0);
+
+		// Control: without the hardening pairs the repo-nominated hook runs.
+		expect(status(clean).exitCode).toBe(0);
+		expect(existsSync(marker)).toBe(true);
+		rmSync(marker, { force: true });
+
+		// A granted env pins core.fsmonitor=false at command scope, which beats
+		// the repo-local config, so the script never runs and the PAT never
+		// reaches it.
+		expect(status({ ...clean, ...buildBotEnv(CONFIG) }).exitCode).toBe(0);
+		expect(existsSync(marker)).toBe(false);
 	});
 });
 

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { vcsGitDiscover } from "@oh-my-pi/pi-natives";
 import { buildBotCommitEnv, installCoauthorHook, type BotEnvConfig } from "../lib/env";
 import { applyNativeEnv, failClosedNativeEnv } from "../lib/native-commit";
+import { withEnv } from "./helpers";
 
 const CONFIG: BotEnvConfig = {
 	name: "MyProject Agent",
@@ -30,6 +31,39 @@ async function stage(repo: string, name: string): Promise<void> {
 	await git(["add", name], repo);
 }
 
+/**
+ * Every ambient GIT_ variable override (and GNUPGHOME), cleared for a test's
+ * duration. An omp bot session exports GIT_AUTHOR, GIT_COMMITTER and
+ * GIT_CONFIG variables, which beat the repo-local config these tests rely on,
+ * and the native path reads the process environment directly.
+ * GIT_BOT_CONFIG_DIR is this file's own fixture, not an ambient override, so
+ * it stays.
+ */
+function ambientGitEnv(): Record<string, undefined> {
+	const pairs: Record<string, undefined> = {};
+	for (const key of Object.keys(process.env)) {
+		if (key === "GNUPGHOME" || (key.startsWith("GIT_") && key !== "GIT_BOT_CONFIG_DIR")) pairs[key] = undefined;
+	}
+	return pairs;
+}
+
+/**
+ * Run a native-path test with every ambient GIT_ variable cleared from BOTH the
+ * process env (spawned git) and the real libc env (gitoxide reads that one
+ * directly); both are restored afterwards.
+ */
+async function withCleanGitEnv(fn: () => Promise<void>): Promise<void> {
+	const ambient = ambientGitEnv();
+	await withEnv(ambient, async () => {
+		const clearNative = applyNativeEnv(ambient);
+		try {
+			await fn();
+		} finally {
+			clearNative();
+		}
+	});
+}
+
 beforeEach(async () => {
 	botDirBackup = process.env.GIT_BOT_CONFIG_DIR;
 	botDirTemp = mkdtempSync(join(tmpdir(), "gbi-native-commit-"));
@@ -49,7 +83,7 @@ afterEach(() => {
 });
 
 describe("native commit environment", () => {
-	test("bot env gives a native commit bot identity and the human trailer", async () => {
+	test("bot env gives a native commit bot identity and the human trailer", () => withCleanGitEnv(async () => {
 		installCoauthorHook(CONFIG);
 		await git(["config", "commit.gpgsign", "true"], repoDir);
 		await git(["config", "user.signingkey", "0000000000000000"], repoDir);
@@ -71,9 +105,9 @@ describe("native commit environment", () => {
 		} finally {
 			restore();
 		}
-	});
+	}));
 
-	test("unconfigured bot blocks a native commit and restores the human", async () => {
+	test("unconfigured bot blocks a native commit and restores the human", () => withCleanGitEnv(async () => {
 		const restore = applyNativeEnv(failClosedNativeEnv());
 		try {
 			await stage(repoDir, "one");
@@ -89,5 +123,5 @@ describe("native commit environment", () => {
 		const repo = vcsGitDiscover(repoDir);
 		await repo?.commitCreate("human after restore", {});
 		expect(await git(["log", "-1", "--format=%an <%ae>"], repoDir)).toBe("Human Local <human@local.test>\n");
-	});
+	}));
 });

@@ -55,6 +55,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { GrantDecision } from "./grant-server";
+import { coAuthorLine } from "./env";
 
 /** The bot identity used for the `Co-authored-by` trailer. */
 interface CommitAsMeBot {
@@ -101,7 +102,7 @@ export interface CommitAsMeHookApi {
 function withBotTrailer(message: string, bot: CommitAsMeBot | null): string {
 	const body = message.replace(/\s+$/, "");
 	if (!bot) return `${body}\n`;
-	const trailer = `Co-authored-by: ${bot.name} <${bot.email}>`;
+	const trailer = coAuthorLine(bot.name, bot.email);
 	const hasTrailer = body.split("\n").some(line => line.trim().toLowerCase() === trailer.toLowerCase());
 	return hasTrailer ? `${body}\n` : `${body}\n\n${trailer}\n`;
 }
@@ -116,7 +117,7 @@ function withBotTrailer(message: string, bot: CommitAsMeBot | null): string {
 function withoutBotTrailer(message: string, bot: CommitAsMeBot | null): string {
 	const body = message.replace(/\s+$/, "");
 	if (!bot) return `${body}\n`;
-	const trailer = `Co-authored-by: ${bot.name} <${bot.email}>`;
+	const trailer = coAuthorLine(bot.name, bot.email);
 	const kept = body
 		.split("\n")
 		.filter(line => line.trim().toLowerCase() !== trailer.toLowerCase())

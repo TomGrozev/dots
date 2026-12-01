@@ -30,8 +30,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { spawnCollect, type SpawnFn } from "./lib/config";
-import { createBotGrantResolver } from "./lib/grant-resolver";
-import { getGrantServer, type GrantDecision, type GrantMode } from "./lib/grant-server";
+import { createBotGrantResolver, type BotGrantResolver } from "./lib/grant-resolver";
+import { getGrantServer, type GrantResolver } from "./lib/grant-server";
 
 export interface BrokerArgs {
 	/** Host unix-socket path the wrapper binds into the sandbox. */
@@ -79,12 +79,14 @@ export function parseBrokerArgs(argv: string[]): BrokerArgs {
 
 /**
  * Launch the host bot gpg-agent with the bot keyring as its homedir, so the
- * restricted extra socket the wrapper forwards exists. Idempotent: gpgconf
- * returns at once when the agent is already running.
+ * restricted extra socket the wrapper forwards exists. Launched once at broker
+ * start; a later grant relaunches only when that socket has gone missing, so a
+ * dead agent still self-heals without a fork on every write.
  */
-async function ensureBotAgent(credsDir: string, spawn: SpawnFn): Promise<void> {
+async function ensureBotAgent(credsDir: string, spawn: SpawnFn, force = false): Promise<void> {
 	const gnupg = join(credsDir, "gnupg");
 	if (!existsSync(gnupg)) return;
+	if (!force && existsSync(join(gnupg, "S.gpg-agent.extra"))) return;
 	try {
 		const res = await spawn(["gpgconf", "--launch", "gpg-agent"], { GNUPGHOME: gnupg });
 		if (res.exitCode !== 0) {
@@ -122,22 +124,37 @@ export async function createBroker(options: BrokerOptions): Promise<BrokerHandle
 	if (snapshot.identityWarning !== null) {
 		console.warn(`[git-bot-identity] human identity unresolved: all grants stay blocked: ${snapshot.identityWarning}`);
 	}
-	// Provision the signing key and hooks up front. A refusal here is not fatal:
-	// the broker still listens and reports the same refusal per request.
-	const provisioning = await bot.resolver("write");
-	if (!provisioning.ok && snapshot.config !== null) {
-		console.warn(`[git-bot-identity] broker provisioning refused: ${provisioning.reason}`);
+	// Provision the signing key BEFORE the socket appears: the wrapper waits for
+	// the socket and then stages the public keyring, so the key that will sign
+	// must already be in it. A refusal here is not fatal: the broker still
+	// listens and reports the same refusal per request.
+	const key = await bot.ensureSigningKey();
+	if (!key.ok && snapshot.config !== null) {
+		console.warn(`[git-bot-identity] broker provisioning refused: ${key.reason}`);
 	}
-	await ensureBotAgent(credsDir, spawn);
+	// One launch at startup; the per-grant path only relaunches if the extra
+	// socket vanished.
+	await ensureBotAgent(credsDir, spawn, true);
 
-	const resolver = async (mode: GrantMode): Promise<GrantDecision> => {
+	// Bind as soon as the key is in place. The co-author hooks are mounted
+	// read-only from the creds dir, so write them now (a no-op when current)
+	// while the launch waiters can already connect.
+	const server = getGrantServer(credsDir, resolver(credsDir, bot, spawn), { socketPath: socket });
+	const hooks = await bot.ensureCoauthorHook();
+	if (!hooks.ok && snapshot.config !== null) {
+		console.warn(`[git-bot-identity] co-author hook not installed: ${hooks.reason}`);
+	}
+	return { socketPath: server.socketPath, stop: () => server.stop() };
+}
+
+/** The grant resolver: the bot resolver plus an agent relaunch when the extra
+ * socket is missing before a signing grant. */
+function resolver(credsDir: string, bot: BotGrantResolver, spawn: SpawnFn): GrantResolver {
+	return async mode => {
 		const decision = await bot.resolver(mode);
-		if (decision.ok && mode !== "read") await ensureBotAgent(credsDir, spawn);
+		if (decision.ok && (mode === "write" || mode === "native")) await ensureBotAgent(credsDir, spawn);
 		return decision;
 	};
-
-	const server = getGrantServer(credsDir, resolver, { socketPath: socket });
-	return { socketPath: server.socketPath, stop: () => server.stop() };
 }
 
 /** CLI entry point. Keeps the process alive to serve grants. */

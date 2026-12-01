@@ -29,13 +29,13 @@ import { chmodSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { instanceId } from "./shim";
 
+import type { GrantDecision, GrantMode } from "./grant-protocol";
+
 /** The credential classes a client can request. `native` is the no-PAT env for
  * omp's in-process commit path (lib/native-commit.ts), served by the host broker
- * so a sandboxed omp never needs the bot secret key. */
-export type GrantMode = "read" | "write" | "native";
-
-/** A grant answer: the env to apply, or a reason the request was refused. */
-export type GrantDecision = { ok: true; env: Record<string, string> } | { ok: false; reason: string };
+ * so a sandboxed omp never needs the bot secret key. `identity` is name/email
+ * only, for UI that must never see the PAT. */
+export type { GrantDecision, GrantMode } from "./grant-protocol";
 
 /** Computes the env for a requested mode. index.ts supplies the real one. */
 export type GrantResolver = (mode: GrantMode) => GrantDecision | Promise<GrantDecision>;
@@ -98,11 +98,16 @@ export function stopGrantServer(credsDir: string): void {
 	registry().get(credsDir)?.stop();
 }
 
-/** Protocol: one request line `GET read\n`, `GET write\n` or `GET native\n`;
- * one JSON response line. */
+/** Protocol: one request line `GET read\n`, `GET write\n`, `GET native\n` or
+ * `GET identity\n`; one JSON response line. */
 async function handleRequest(line: string, resolver: GrantResolver): Promise<GrantDecision> {
-	const match = /^GET (read|write|native)\s*$/.exec(line);
-	if (!match) return { ok: false, reason: "malformed request: expected 'GET read', 'GET write' or 'GET native'" };
+	const match = /^GET (read|write|native|identity)\s*$/.exec(line);
+	if (!match) {
+		return {
+			ok: false,
+			reason: "malformed request: expected 'GET read', 'GET write', 'GET native' or 'GET identity'",
+		};
+	}
 	return resolver(match[1] as GrantMode);
 }
 

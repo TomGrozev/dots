@@ -5,7 +5,8 @@
  * bot's transport only (no signing, no hook), `write` resolves the signing key
  * in precedence order (config.json signingKeyFile, then signingKey, then the
  * generated bot key) and grants full bot credentials plus the co-author hook,
- * and `native` returns the no-PAT env omp's in-process commit path consumes.
+ * `native` returns the no-PAT env omp's in-process commit path consumes, and
+ * `identity` returns the bot name/email only (no PAT) for UI.
  *
  * One implementation, two callers:
  *  - index.ts builds it for the in-process grant server (devcontainer, agent pod,
@@ -16,16 +17,19 @@
  *    the host creds dir, and no PATH is added because the broker cannot know the
  *    sandbox's PATH.
  *
- * Every request refreshes the config cache first: config.json is re-statted and
- * reloaded only when it changed, so an edited config or a rotated token is
- * picked up on the next call. The resolved signing key id is cached per config
- * version, so an unchanged config never re-runs gpg import or list-secret-keys.
- * Credentials are never written to disk here; they travel only in the returned
- * env.
+ * The config cache and the resolved signing key are process-wide, keyed by
+ * creds dir through a `Symbol.for` registry: omp re-imports the extension on
+ * every bind (new session, subagent), and neither config.json nor its signing
+ * key changes between binds. Every request still refreshes the config cache
+ * first: config.json is re-statted and reloaded only when it changed, so an
+ * edited config or a rotated token is picked up on the next call, and the
+ * signing key is re-resolved only when the config stamp changes. Credentials
+ * are never written to disk here; they travel only in the returned env.
  */
 import {
 	createBotConfigCache,
 	sameConfigStamp,
+	type BotConfigCache,
 	type BotConfigSnapshot,
 	type ConfigStamp,
 	type SpawnFn,
@@ -69,6 +73,9 @@ export interface BotGrantResolverOptions {
 	signingGnupg?: string;
 }
 
+/** A provisioning step that either completed or names why it could not. */
+export type ProvisionResult = { ok: true } | { ok: false; reason: string };
+
 /** The resolver plus the operations the extension wiring needs from it. */
 export interface BotGrantResolver {
 	/** The grant server / broker resolver: mode in, env or refusal out. */
@@ -79,9 +86,46 @@ export interface BotGrantResolver {
 	getBot(): Promise<{ name: string; email: string } | null>;
 	/** Warm (or refresh) the config cache, returning the snapshot. */
 	refresh(): Promise<BotConfigSnapshot>;
+	/**
+	 * Provision the signing key without building a grant env or touching the
+	 * hooks. The broker calls this before binding its socket, so the keyring the
+	 * wrapper stages already holds the key that will sign.
+	 */
+	ensureSigningKey(): Promise<ProvisionResult>;
+	/** Install the co-author hooks (no-op when already current). */
+	ensureCoauthorHook(): Promise<ProvisionResult>;
 }
 
 type WriteConfigResult = { ok: true; envConfig: BotEnvConfig } | { ok: false; reason: string };
+
+interface ResolverCache {
+	config: BotConfigCache;
+	signing: { stamp: ConfigStamp; keyId: string } | null;
+}
+
+/**
+ * Registry key for the process-wide resolver caches. `Symbol.for` so every
+ * re-import of this module in one process shares them; keyed by creds dir
+ * because that is the unit a grant server and keyring belong to.
+ */
+const CACHE_KEY = Symbol.for("omp.git-bot-identity.resolver-cache");
+
+function resolverCache(credsDir: string, spawn: SpawnFn): ResolverCache {
+	const g = globalThis as unknown as Record<symbol, Map<string, ResolverCache> | undefined>;
+	let registry = g[CACHE_KEY];
+	if (registry === undefined) {
+		registry = new Map<string, ResolverCache>();
+		g[CACHE_KEY] = registry;
+	}
+	let entry = registry.get(credsDir);
+	if (entry === undefined) {
+		// The first bind's spawn is the one used for config reads; every bind in
+		// one process passes the same pristine-env reader.
+		entry = { config: createBotConfigCache(credsDir, spawn), signing: null };
+		registry.set(credsDir, entry);
+	}
+	return entry;
+}
 
 /**
  * Build the shared resolver. `options.envDir`/`hooksDir`/`realPath` are fixed for
@@ -90,12 +134,12 @@ type WriteConfigResult = { ok: true; envConfig: BotEnvConfig } | { ok: false; re
  */
 export function createBotGrantResolver(options: BotGrantResolverOptions): BotGrantResolver {
 	const { credsDir, spawn, envDir, hooksDir, realPath, signingGnupg } = options;
-	const configCache = createBotConfigCache(credsDir, spawn);
+	const cache = resolverCache(credsDir, spawn);
+	const configCache = cache.config;
 	/** Write/native envs sign through the agent-hosting keyring when set; read
 	 * envs keep the public-only `envDir/gnupg` for verification. */
 	const withSigningHome = (env: Record<string, string>): Record<string, string> =>
 		signingGnupg === undefined ? env : { ...env, GNUPGHOME: signingGnupg };
-	let signingCache: { stamp: ConfigStamp; keyId: string } | null = null;
 
 	const resolveCommon = async () => {
 		const snapshot = await configCache.refresh();
@@ -133,8 +177,8 @@ export function createBotGrantResolver(options: BotGrantResolverOptions): BotGra
 		if (config === null) return { ok: false, reason: blockGuidance("bot credentials absent") };
 		const stamp = snapshot.stamp;
 		let signingKey =
-			stamp !== null && signingCache !== null && sameConfigStamp(signingCache.stamp, stamp)
-				? signingCache.keyId
+			stamp !== null && cache.signing !== null && sameConfigStamp(cache.signing.stamp, stamp)
+				? cache.signing.keyId
 				: undefined;
 		if (signingKey === undefined) {
 			try {
@@ -153,7 +197,7 @@ export function createBotGrantResolver(options: BotGrantResolverOptions): BotGra
 					reason: blockGuidance(`signing key setup failed: ${err instanceof Error ? err.message : String(err)}`),
 				};
 			}
-			if (stamp !== null) signingCache = { stamp, keyId: signingKey };
+			if (stamp !== null) cache.signing = { stamp, keyId: signingKey };
 		}
 		return { ok: true, envConfig: { ...base, signingKey } };
 	};
@@ -161,6 +205,10 @@ export function createBotGrantResolver(options: BotGrantResolverOptions): BotGra
 	const resolver: GrantResolver = async (mode): Promise<GrantDecision> => {
 		const common = await resolveCommon();
 		if (!common.ok) return common;
+		if (mode === "identity") {
+			// Name/email only: the dialog that consumes this must never see a PAT.
+			return { ok: true, env: { GIT_AUTHOR_NAME: common.base.name, GIT_AUTHOR_EMAIL: common.base.email } };
+		}
 		if (mode === "read") {
 			const env = buildBotEnv(common.base, envDir);
 			return { ok: true, env: realPath === undefined ? env : { ...env, PATH: realPath } };
@@ -201,6 +249,24 @@ export function createBotGrantResolver(options: BotGrantResolverOptions): BotGra
 		return { ok: true, env: withSigningHome(buildBotCommitEnv(write.envConfig, envDir)) };
 	};
 
+	const ensureSigningKey = async (): Promise<ProvisionResult> => {
+		const common = await resolveCommon();
+		if (!common.ok) return { ok: false, reason: common.reason };
+		const write = await resolveWriteConfig(common.snapshot, common.base);
+		return write.ok ? { ok: true } : { ok: false, reason: write.reason };
+	};
+
+	const ensureCoauthorHook = async (): Promise<ProvisionResult> => {
+		const common = await resolveCommon();
+		if (!common.ok) return { ok: false, reason: common.reason };
+		try {
+			installCoauthorHook(common.base, hooksDir ?? envDir);
+			return { ok: true };
+		} catch (err) {
+			return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+		}
+	};
+
 	return {
 		resolver,
 		resolveCommitEnv,
@@ -209,5 +275,7 @@ export function createBotGrantResolver(options: BotGrantResolverOptions): BotGra
 			const snapshot = await configCache.refresh();
 			return snapshot.config === null ? null : { name: snapshot.config.name, email: snapshot.config.email };
 		},
+		ensureSigningKey,
+		ensureCoauthorHook,
 	};
 }

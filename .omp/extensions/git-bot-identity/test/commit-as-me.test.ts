@@ -136,16 +136,24 @@ beforeEach(() => {
 	repo = join(root, "repo");
 	home = join(root, "home");
 	mkdirSync(home, { recursive: true });
-	// The tool runs git via PATH; strip the extension's guidance shim (present on
-	// the omp-inherited PATH) so the REAL git runs, exactly as the pristine
+	// The tool runs git via PATH; strip every shim dir (present on the
+	// omp-inherited PATH, under both `${credsDir}/shim-<id>` and
+	// `/tmp/gbi-shim/shim-<id>`) so the REAL git runs, exactly as the pristine
 	// pre-neutralization PATH does in production.
 	const realPath =
 		(process.env.PATH ?? "/usr/bin:/bin")
 			.split(":")
-			.filter(entry => entry !== "" && !entry.includes("git-bot-identity/shim"))
+			.filter(entry => entry !== "" && !/^shim(-[\w-]+)?$/.test(entry.split("/").pop() ?? ""))
 			.join(":") || "/usr/bin:/bin";
+	// Start from the developer's env minus every GIT_* override (and GNUPGHOME):
+	// an omp bot session exports GIT_AUTHOR_*/GIT_COMMITTER_*/GIT_CONFIG_* that
+	// would beat this repo's local config and hide what the tool actually does.
+	const baseEnv: Record<string, string> = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (value !== undefined && key !== "GNUPGHOME" && !key.startsWith("GIT_")) baseEnv[key] = value;
+	}
 	humanEnv = {
-		...process.env,
+		...baseEnv,
 		HOME: home,
 		XDG_CONFIG_HOME: join(home, ".config"),
 		GIT_CONFIG_GLOBAL: "/dev/null",
@@ -153,19 +161,6 @@ beforeEach(() => {
 		GIT_CONFIG_NOSYSTEM: "1",
 		PATH: realPath,
 	};
-	// Remove any bot identity that may have leaked from another test file.
-	delete humanEnv.GIT_AUTHOR_NAME;
-	delete humanEnv.GIT_AUTHOR_EMAIL;
-	delete humanEnv.GIT_COMMITTER_NAME;
-	delete humanEnv.GIT_COMMITTER_EMAIL;
-	delete humanEnv.GNUPGHOME;
-	delete humanEnv.GIT_CONFIG_COUNT;
-	delete humanEnv.GIT_CONFIG_KEY_0;
-	delete humanEnv.GIT_CONFIG_KEY_1;
-	delete humanEnv.GIT_CONFIG_KEY_2;
-	delete humanEnv.GIT_CONFIG_VALUE_0;
-	delete humanEnv.GIT_CONFIG_VALUE_1;
-	delete humanEnv.GIT_CONFIG_VALUE_2;
 
 	expect(Bun.spawnSync(["git", "init", "-q", repo], { env: humanEnv }).exitCode).toBe(0);
 	expect(git(["config", "user.name", HUMAN_NAME]).code).toBe(0);

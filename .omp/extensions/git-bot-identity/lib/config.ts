@@ -230,7 +230,7 @@ export interface BotConfigSnapshot {
 	identityWarning: string | null;
 }
 
-interface BotConfigCache {
+export interface BotConfigCache {
 	/** Re-stat; re-read and re-resolve only when mtime/size changed. */
 	refresh(): Promise<BotConfigSnapshot>;
 }

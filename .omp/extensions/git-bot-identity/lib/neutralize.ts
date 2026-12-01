@@ -40,6 +40,35 @@ export function denyConfigContent(): string {
 	return `[credential]\n\thelper =\n`;
 }
 
+/**
+ * Command-line-scope git config applied to EVERY environment the extension
+ * builds (granted envs and the neutral overlay). Command scope is applied after
+ * local config, so these beat a hostile repo's `.git/config`:
+ *  - `core.fsmonitor=false` disables a repo-nominated fsmonitor hook, which git
+ *    would otherwise run as the caller during a plain `git status`;
+ *  - `diff.external=` resets an external diff driver (it runs arbitrary code);
+ *  - `core.sshCommand=` resets a repo-nominated SSH command;
+ *  - `credential.helper=` (empty) resets the credential-helper list.
+ * The neutral overlay also sets GIT_CONFIG_NOSYSTEM, so /etc/gitconfig cannot
+ * reintroduce any of them.
+ */
+export const HARDENING_CONFIG_PAIRS: ReadonlyArray<[string, string]> = [
+	["core.fsmonitor", "false"],
+	["diff.external", ""],
+	["core.sshCommand", ""],
+	["credential.helper", ""],
+];
+
+/** The hardening pairs as GIT_CONFIG_COUNT/KEY_n/VALUE_n env entries. */
+export function hardeningConfigEnv(): Record<string, string> {
+	const env: Record<string, string> = { GIT_CONFIG_COUNT: String(HARDENING_CONFIG_PAIRS.length) };
+	HARDENING_CONFIG_PAIRS.forEach(([key, value], i) => {
+		env[`GIT_CONFIG_KEY_${i}`] = key;
+		env[`GIT_CONFIG_VALUE_${i}`] = value;
+	});
+	return env;
+}
+
 /** Paths the neutral overlay is built around. */
 interface NeutralPaths {
 	/** Directory holding the UX shim; prepended to PATH. */
@@ -65,6 +94,11 @@ export function neutralBaseEnv(p: NeutralPaths): Record<string, string> {
 	return {
 		PATH: `${p.shimDir}:${p.realPath}`,
 		GBI_GRANT_SOCK: p.grantSock,
+		// System config is out of the trust boundary: /etc/gitconfig could
+		// re-add an insteadOf, ssh command, or credential helper the overlay
+		// exists to strip.
+		GIT_CONFIG_NOSYSTEM: "1",
+		...hardeningConfigEnv(),
 		GIT_CONFIG_GLOBAL: p.denyConfigPath,
 		GIT_SSH_COMMAND: "false",
 		GIT_TERMINAL_PROMPT: "0",

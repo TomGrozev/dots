@@ -12,15 +12,16 @@ import { redeem } from "./grant-probe";
 import { stopGrantServer } from "../lib/grant-server";
 import { GRANT_CLIENT_PATH, shimDirFor } from "../lib/shim";
 import type { SpawnFn } from "../lib/config";
+import { configPairs, makeCredsDir, stubSpawn, writeCredsConfig } from "./helpers";
 
 let credsDir: string;
 let botDirBackup: string | undefined;
 let botDirTemp: string;
 
 beforeEach(() => {
-	credsDir = mkdtempSync(join(tmpdir(), "gbi-identity-"));
+	credsDir = makeCredsDir("gbi-identity-");
 	botDirBackup = process.env.GIT_BOT_CONFIG_DIR;
-	botDirTemp = mkdtempSync(join(tmpdir(), "gbi-bot-"));
+	botDirTemp = makeCredsDir("gbi-bot-");
 	process.env.GIT_BOT_CONFIG_DIR = botDirTemp;
 });
 
@@ -40,34 +41,14 @@ const BASE = {
 	humanNoreply: "1491414+TomGrozev@users.noreply.github.com",
 };
 
-function writeCreds(overrides: Record<string, unknown> = {}) {
-	writeFileSync(join(credsDir, "config.json"), JSON.stringify({ ...BASE, ...overrides }));
-}
-
-/** The ordered command-line-scope config pairs buildBotEnv emits. */
-function configPairs(env: Record<string, string>): Array<[string, string]> {
-	const count = Number(env.GIT_CONFIG_COUNT);
-	return Array.from({ length: count }, (_, i) => [
-		env[`GIT_CONFIG_KEY_${i}`] as string,
-		env[`GIT_CONFIG_VALUE_${i}`] as string,
-	]);
-}
-
-/** Fake gpg: the bot keyring already holds a secret key, so ensureBotKey never
- * shells out to a real gpg or generates anything. */
-function fakeGpgSpawn(): SpawnFn {
-	return async (cmd: string[]) => {
-		if (cmd.includes("--list-secret-keys")) {
-			return { exitCode: 0, stdout: "sec:u:2048:1:ABCDEF1234567890:20260101::...", stderr: "" };
-		}
-		return { exitCode: 0, stdout: "", stderr: "" };
-	};
-}
+/** The bot keyring already holds a secret key, so key setup never shells out to
+ * generate one: the only gpg lookup is --list-secret-keys. */
+const GPG_SPAWN = { "--list-secret-keys": "sec:u:2048:1:ABCDEF1234567890:20260101::..." };
 
 describe("grant resolver (read)", () => {
 	test("read with creds: transport only, no signing, real PATH", async () => {
-		writeCreds();
-		const { neutralEnv } = await createDefault({ credsDir, spawn: fakeGpgSpawn() });
+		writeCredsConfig(credsDir, BASE);
+		const { neutralEnv } = await createDefault({ credsDir, spawn: stubSpawn(GPG_SPAWN) });
 		const reply = await redeem(neutralEnv.GBI_GRANT_SOCK as string, "read");
 		expect(reply.ok).toBe(true);
 		const env = reply.env as Record<string, string>;
@@ -100,8 +81,8 @@ describe("grant resolver (read)", () => {
 
 describe("grant resolver (write)", () => {
 	test("write with creds: full creds plus bot signing and the co-author hook", async () => {
-		writeCreds();
-		const { neutralEnv } = await createDefault({ credsDir, spawn: fakeGpgSpawn() });
+		writeCredsConfig(credsDir, BASE);
+		const { neutralEnv } = await createDefault({ credsDir, spawn: stubSpawn(GPG_SPAWN) });
 		const reply = await redeem(neutralEnv.GBI_GRANT_SOCK as string, "write");
 		expect(reply.ok).toBe(true);
 		const env = reply.env as Record<string, string>;
@@ -122,7 +103,7 @@ describe("grant resolver (write)", () => {
 	});
 
 	test("write with a config.json missing a required key: refused (fail-closed)", async () => {
-		writeCreds({ token: undefined });
+		writeCredsConfig(credsDir, BASE, { token: undefined });
 		const { neutralEnv } = await createDefault({ credsDir });
 		const reply = await redeem(neutralEnv.GBI_GRANT_SOCK as string, "write");
 		expect(reply.ok).toBe(false);
@@ -130,7 +111,7 @@ describe("grant resolver (write)", () => {
 	});
 
 	test("write with failing gpg key setup: refused (fail-closed, no unsigned fallback)", async () => {
-		writeCreds();
+		writeCredsConfig(credsDir, BASE);
 		const failingSpawn: SpawnFn = async () => ({ exitCode: 1, stdout: "", stderr: "" });
 		const { neutralEnv } = await createDefault({ credsDir, spawn: failingSpawn });
 		const reply = await redeem(neutralEnv.GBI_GRANT_SOCK as string, "write");
@@ -167,27 +148,27 @@ describe("createDefault neutral scaffold", () => {
  */
 describe("grant resolver (config reload)", () => {
 	test("no config at bind: a config written afterwards makes the next write succeed", async () => {
-		const { neutralEnv } = await createDefault({ credsDir, spawn: fakeGpgSpawn() });
+		const { neutralEnv } = await createDefault({ credsDir, spawn: stubSpawn(GPG_SPAWN) });
 		const sock = neutralEnv.GBI_GRANT_SOCK as string;
 		expect((await redeem(sock, "write")).ok).toBe(false);
-		writeCreds();
+		writeCredsConfig(credsDir, BASE);
 		const reply = await redeem(sock, "write");
 		expect(reply.ok).toBe(true);
 		expect((reply.env as Record<string, string>).GIT_AUTHOR_EMAIL).toBe(BASE.email);
 	});
 
 	test("a rotated token takes effect on the next grant", async () => {
-		writeCreds();
-		const { neutralEnv } = await createDefault({ credsDir, spawn: fakeGpgSpawn() });
+		writeCredsConfig(credsDir, BASE);
+		const { neutralEnv } = await createDefault({ credsDir, spawn: stubSpawn(GPG_SPAWN) });
 		const sock = neutralEnv.GBI_GRANT_SOCK as string;
 		expect((await redeem(sock, "read")).env?.GH_TOKEN).toBe(BASE.token);
-		writeCreds({ token: "github_pat_rotated" });
+		writeCredsConfig(credsDir, BASE, { token: "github_pat_rotated" });
 		expect((await redeem(sock, "read")).env?.GH_TOKEN).toBe("github_pat_rotated");
 	});
 
 	test("a deleted config refuses the next write (fail closed)", async () => {
-		writeCreds();
-		const { neutralEnv } = await createDefault({ credsDir, spawn: fakeGpgSpawn() });
+		writeCredsConfig(credsDir, BASE);
+		const { neutralEnv } = await createDefault({ credsDir, spawn: stubSpawn(GPG_SPAWN) });
 		const sock = neutralEnv.GBI_GRANT_SOCK as string;
 		expect((await redeem(sock, "write")).ok).toBe(true);
 		rmSync(join(credsDir, "config.json"), { force: true });
@@ -197,8 +178,8 @@ describe("grant resolver (config reload)", () => {
 	});
 
 	test("a malformed config refuses with the parse reason, never a stale grant", async () => {
-		writeCreds();
-		const { neutralEnv } = await createDefault({ credsDir, spawn: fakeGpgSpawn() });
+		writeCredsConfig(credsDir, BASE);
+		const { neutralEnv } = await createDefault({ credsDir, spawn: stubSpawn(GPG_SPAWN) });
 		const sock = neutralEnv.GBI_GRANT_SOCK as string;
 		expect((await redeem(sock, "write")).ok).toBe(true);
 		writeFileSync(join(credsDir, "config.json"), "{ this is not json");
@@ -211,7 +192,7 @@ describe("grant resolver (config reload)", () => {
 	test("an unchanged config does not re-run gpg import on a repeat write", async () => {
 		const keyFile = join(credsDir, "signing-key.asc");
 		writeFileSync(keyFile, "dummy armored key");
-		writeCreds({ signingKeyFile: keyFile });
+		writeCredsConfig(credsDir, BASE, { signingKeyFile: keyFile });
 		const imports: string[][] = [];
 		const spawn: SpawnFn = async cmd => {
 			if (cmd.includes("--import")) imports.push(cmd);
@@ -228,9 +209,9 @@ describe("grant resolver (config reload)", () => {
 	});
 
 	test("getBot reflects a config written after bind (no rebind needed)", async () => {
-		const { getBot } = await createDefault({ credsDir, spawn: fakeGpgSpawn() });
+		const { getBot } = await createDefault({ credsDir, spawn: stubSpawn(GPG_SPAWN) });
 		expect(await getBot()).toBeNull();
-		writeCreds();
+		writeCredsConfig(credsDir, BASE);
 		expect(await getBot()).toEqual({ name: BASE.name, email: BASE.email });
 	});
 });

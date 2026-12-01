@@ -26,9 +26,10 @@
  * agent credentials have been verified present.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { HARDENING_CONFIG_PAIRS } from "./neutralize";
 
 export interface BotEnvConfig {
 	/** Agent account display name; used for author/committer. */
@@ -52,14 +53,20 @@ export function botConfigDir(): string {
 	return process.env.GIT_BOT_CONFIG_DIR ?? join(homedir(), ".config", "git-bot-identity");
 }
 
+/** The one rendering of a Co-authored-by line, shared by the bot trailer, the
+ * hooks, and `commit_as_me`'s message edits. */
+export function coAuthorLine(name: string, email: string): string {
+	return `Co-authored-by: ${name} <${email}>`;
+}
+
+export function coAuthorTrailer(config: BotEnvConfig): string {
+	return coAuthorLine(config.humanName, config.humanNoreply);
+}
+
 /**
  * Compose the env overlay applied to a write-class call. Every entry is additive;
  * the caller merges over the tool call's existing env.
  */
-export function coAuthorTrailer(config: BotEnvConfig): string {
-	return `Co-authored-by: ${config.humanName} <${config.humanNoreply}>`;
-}
-
 export function buildBotEnv(config: BotEnvConfig, dir?: string): Record<string, string> {
 	const base = dir ?? botConfigDir();
 	const coAuthor = coAuthorTrailer(config);
@@ -80,6 +87,8 @@ export function buildBotEnv(config: BotEnvConfig, dir?: string): Record<string, 
 		[tokenInsteadOf, "git@github.com:"],
 		[tokenInsteadOf, "ssh://git@github.com/"],
 		["core.hooksPath", join(base, "hooks")],
+		// Last so it beats any of the above and any repo-local config.
+		...HARDENING_CONFIG_PAIRS,
 	);
 
 	const env: Record<string, string> = {
@@ -125,7 +134,7 @@ export function buildBotCommitEnv(config: BotEnvConfig, dir?: string): Record<st
 		// off so a human signing key is never pulled into a bot commit.
 		pairs.push(["commit.gpgsign", "false"]);
 	}
-	pairs.push(["core.hooksPath", join(base, "hooks")]);
+	pairs.push(["core.hooksPath", join(base, "hooks")], ...HARDENING_CONFIG_PAIRS);
 
 	const env: Record<string, string> = {
 		GIT_CONFIG_COUNT: String(pairs.length),
@@ -180,6 +189,18 @@ if [ "\${GIT_BOT_NATIVE:-}" != "1" ]; then exit 0; fi
 if grep -qi "^Co-authored-by:" "$COMMIT_MSG_FILE"; then exit 0; fi
 ${trailer}`;
 	mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
-	writeFileSync(join(hooksDir, "prepare-commit-msg"), prepare, { mode: 0o755 });
-	writeFileSync(join(hooksDir, "commit-msg"), commitMsg, { mode: 0o755 });
+	writeIfChanged(join(hooksDir, "prepare-commit-msg"), prepare, 0o755);
+	writeIfChanged(join(hooksDir, "commit-msg"), commitMsg, 0o755);
+}
+
+/** Write only when the content differs: the resolver re-installs the hooks on
+ * every write/native grant, and rewriting byte-identical scripts is a needless
+ * inode write on a hot path. */
+function writeIfChanged(path: string, content: string, mode: number): void {
+	try {
+		if (readFileSync(path, "utf8") === content) return;
+	} catch {
+		// Absent or unreadable: write it below.
+	}
+	writeFileSync(path, content, { mode });
 }

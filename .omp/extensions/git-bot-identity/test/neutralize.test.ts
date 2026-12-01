@@ -45,6 +45,16 @@ describe("neutralBaseEnv", () => {
 		expect(env.GH_ENTERPRISE_TOKEN).toBe(NO_CREDS_SENTINEL);
 		expect(env.GNUPGHOME).toBe(p.gnupgHome);
 		expect(env.SSH_AUTH_SOCK).toBe("");
+		// Hostile repo config cannot nominate an exec vector, and no inherited
+		// credential helper survives: command scope beats local config.
+		expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
+		expect(env.GIT_CONFIG_COUNT).toBe("4");
+		expect([0, 1, 2, 3].map(i => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]])).toEqual([
+			["core.fsmonitor", "false"],
+			["diff.external", ""],
+			["core.sshCommand", ""],
+			["credential.helper", ""],
+		]);
 	});
 
 	test("has exactly the pinned key set and no extras", () => {
@@ -53,6 +63,16 @@ describe("neutralBaseEnv", () => {
 			[
 				"PATH",
 				"GBI_GRANT_SOCK",
+				"GIT_CONFIG_NOSYSTEM",
+				"GIT_CONFIG_COUNT",
+				"GIT_CONFIG_KEY_0",
+				"GIT_CONFIG_KEY_1",
+				"GIT_CONFIG_KEY_2",
+				"GIT_CONFIG_KEY_3",
+				"GIT_CONFIG_VALUE_0",
+				"GIT_CONFIG_VALUE_1",
+				"GIT_CONFIG_VALUE_2",
+				"GIT_CONFIG_VALUE_3",
 				"GIT_CONFIG_GLOBAL",
 				"GIT_SSH_COMMAND",
 				"GIT_TERMINAL_PROMPT",
@@ -67,6 +87,17 @@ describe("neutralBaseEnv", () => {
 });
 
 describe("denyConfigContent", () => {
+	test("bin/omp-sandbox writes exactly these bytes as its deny gitconfig", () => {
+		const script = readFileSync(join(import.meta.dir, "../../../../bin/omp-sandbox"), "utf8");
+		const line = script.split("\n").find(l => l.includes('>"$gbi_tmp/deny-gitconfig"'));
+		expect(line).toBeDefined();
+		const match = /printf '([^']*)' >"\$gbi_tmp\/deny-gitconfig"/.exec(line ?? "");
+		expect(match).not.toBeNull();
+		// printf interprets the escapes, so unescape them before comparing bytes.
+		const bytes = (match?.[1] ?? "").replaceAll("\\n", "\n").replaceAll("\\t", "\t");
+		expect(bytes).toBe(denyConfigContent());
+	});
+
 	test("contains a [credential] section with an empty helper", () => {
 		const content = denyConfigContent();
 		expect(content).toContain("[credential]");

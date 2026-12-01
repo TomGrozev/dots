@@ -73,7 +73,7 @@ describe("sandbox bind", () => {
 		if (!native.ok) expect(native.reason).toContain("unreachable");
 	});
 
-	test("asks the broker for read, write and native over GBI_GRANT_SOCK", async () => {
+	test("asks the broker for an identity grant, then write and native over GBI_GRANT_SOCK", async () => {
 		const socket = join(socketDir, "grant.sock");
 		const seen: string[] = [];
 		const server = Bun.listen({
@@ -100,7 +100,7 @@ describe("sandbox bind", () => {
 			expect(write.ok).toBe(true);
 			const native = await bind.resolveBotCommitEnv();
 			expect(native.ok).toBe(true);
-			expect(seen).toEqual(["GET read", "GET write", "GET native"]);
+			expect(seen).toEqual(["GET identity", "GET write", "GET native"]);
 			expect(readdirSync(credsDir)).toEqual([]);
 		} finally {
 			server.stop(true);

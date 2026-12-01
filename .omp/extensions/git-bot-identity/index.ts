@@ -70,7 +70,7 @@ import { createBotGrantResolver } from "./lib/grant-resolver";
 import { neutralBaseEnv, writeDenyConfig } from "./lib/neutralize";
 import { installShim, installShimCleanup, isShimPathEntry, shimDirFor, sweepStaleShimState } from "./lib/shim";
 import { getGrantServer, type GrantDecision } from "./lib/grant-server";
-import { requestGrant } from "./lib/broker-client";
+import { requestGrant, requestIdentity } from "./lib/broker-client";
 import { isSandboxMode, SANDBOX_SHIM_BASE, SANDBOX_VIEW_DIR, sandboxGrantSocket } from "./lib/sandbox";
 import { installSetup } from "./lib/setup";
 import { installCommitAsMe } from "./lib/commit-as-me";
@@ -85,6 +85,28 @@ interface CreateOptions {
 	sandbox?: boolean;
 	/** Broker socket override (tests). Production reads GBI_GRANT_SOCK. */
 	grantSock?: string;
+}
+
+/** Drop every shim dir (this process's, another's) from a PATH value: resolving
+ * git/gh through one points a wrapper's REALBIN at itself. */
+function withoutShimDirs(pathValue: string, credsDir: string): string {
+	return pathValue.split(":").filter(entry => !isShimPathEntry(credsDir, entry)).join(":");
+}
+
+/** The pristine env for commit_as_me: the snapshot with `path` installed, the
+ * overlay keys the snapshot only carries because it inherited our own overlay
+ * removed (so a value the human set survives), and never the grant socket. */
+function pristineEnvFrom(
+	snapshot: Record<string, string>,
+	overlay: Record<string, string>,
+	path: string,
+): Record<string, string> {
+	const pristine: Record<string, string> = { ...snapshot, PATH: path };
+	for (const [key, value] of Object.entries(overlay)) {
+		if (key !== "PATH" && pristine[key] === value) delete pristine[key];
+	}
+	delete pristine.GBI_GRANT_SOCK;
+	return pristine;
 }
 
 /**
@@ -158,10 +180,7 @@ export async function createDefault(options: CreateOptions = {}): Promise<BotIde
 	// restore transport on granted calls. Both this process's `shim-<pid>` dir
 	// and any other process's shim dir (and the legacy shared `shim`) are
 	// filtered out.
-	const realPath = (snapshot.PATH ?? "")
-		.split(":")
-		.filter(entry => !isShimPathEntry(credsDir, entry))
-		.join(":");
+	const realPath = withoutShimDirs(snapshot.PATH ?? "", credsDir);
 	const denyConfigPath = join(credsDir, "deny-gitconfig");
 	const neutralGnupg = join(credsDir, "neutral-gnupg");
 	// The same inheritance carries the rest of the neutral overlay: with the
@@ -170,11 +189,7 @@ export async function createDefault(options: CreateOptions = {}): Promise<BotIde
 	// Drop each overlay key only when it holds the overlay's own value, so a
 	// value the human set themselves survives; the grant socket never belongs.
 	const overlay = neutralBaseEnv({ shimDir, denyConfigPath, gnupgHome: neutralGnupg, realPath: "", grantSock: "" });
-	const pristineEnv: Record<string, string> = { ...snapshot, PATH: realPath };
-	for (const [key, value] of Object.entries(overlay)) {
-		if (key !== "PATH" && pristineEnv[key] === value) delete pristineEnv[key];
-	}
-	delete pristineEnv.GBI_GRANT_SOCK;
+	const pristineEnv = pristineEnvFrom(snapshot, overlay, realPath);
 	// A pristine-env spawn for the extension's OWN reads (human identity, gpg
 	// key setup), so they are never self-blocked by the neutral overlay.
 	const pristineSpawn: SpawnFn = (cmd, env) => spawnCollect(cmd, env, pristineEnv);
@@ -259,21 +274,14 @@ async function createSandboxBind(options: CreateOptions): Promise<BotIdentityBin
 	const shimDir = shimDirFor(SANDBOX_SHIM_BASE);
 	// Drop any sandbox shim dir inherited from a previous bind, so the real PATH
 	// used by commit_as_me never routes human git through the bot shim.
-	const sandboxPath = (snapshot.PATH ?? "")
-		.split(":")
-		.filter(entry => !isShimPathEntry(SANDBOX_SHIM_BASE, entry))
-		.join(":");
+	const sandboxPath = withoutShimDirs(snapshot.PATH ?? "", SANDBOX_SHIM_BASE);
 	const grantSock = options.grantSock ?? sandboxGrantSocket();
 	const denyConfigPath = join(SANDBOX_VIEW_DIR, "deny-gitconfig");
 	const gnupgHome = join(SANDBOX_VIEW_DIR, "gnupg");
 	const overlay = neutralBaseEnv({ shimDir, denyConfigPath, gnupgHome, realPath: sandboxPath, grantSock });
 	// Pristine for commit_as_me's human path: the wrapper env with this overlay
 	// removed where it merely repeats it, and never the broker socket.
-	const pristineEnv: Record<string, string> = { ...snapshot, PATH: sandboxPath };
-	for (const [key, value] of Object.entries(overlay)) {
-		if (key !== "PATH" && key !== "GBI_GRANT_SOCK" && pristineEnv[key] === value) delete pristineEnv[key];
-	}
-	delete pristineEnv.GBI_GRANT_SOCK;
+	const pristineEnv = pristineEnvFrom(snapshot, overlay, sandboxPath);
 	const pristineSpawn: SpawnFn = (cmd, env) => spawnCollect(cmd, env, pristineEnv);
 	const spawn = options.spawn ?? pristineSpawn;
 
@@ -289,17 +297,12 @@ async function createSandboxBind(options: CreateOptions): Promise<BotIdentityBin
 		neutralEnv: overlay,
 		pristineSpawn,
 		pristineEnv,
-		// The bot identity for commit_as_me's dialog and trailer comes from a
-		// read grant: the broker re-reads config.json, so a rotated config needs
-		// no rebind. null when the broker is unreachable or the bot is
-		// unconfigured, which omits the bot row rather than inventing an identity.
-		getBot: async () => {
-			const grant = await requestGrant(grantSock, "read");
-			if (!grant.ok) return null;
-			const name = grant.env.GIT_AUTHOR_NAME;
-			const email = grant.env.GIT_AUTHOR_EMAIL;
-			return name !== undefined && email !== undefined && name !== "" && email !== "" ? { name, email } : null;
-		},
+		// The bot identity for commit_as_me's dialog and trailer comes from an
+		// identity-only grant: the broker re-reads config.json, so a rotated
+		// config needs no rebind, and no PAT crosses the socket for a dialog.
+		// null when the broker is unreachable or the bot is unconfigured, which
+		// omits the bot row rather than inventing an identity.
+		getBot: () => requestIdentity(grantSock),
 		resolveBotWriteEnv: () => requestGrant(grantSock, "write"),
 		resolveBotCommitEnv: () => requestGrant(grantSock, "native"),
 	};
