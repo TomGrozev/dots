@@ -8,6 +8,24 @@
 # shell, by contrast, gets no D-Bus session bus, no SSH agent, no keyring files,
 # no ~/.config/gh and no writable human keyring.
 #
+# Writable trees are a narrow allowlist: agent state (sessions, logs, memory
+# databases) under ~/.omp/agent plus ~/.omp/{logs,cache,debug,wt} and the
+# snap-compaction ledger, toolchain caches
+# (~/.cache/{uv,pip,bun,go-build,ms-playwright,omp}, ~/.bun/install/cache,
+# ~/.cargo/registry and ~/.cargo/git), and the projects the agent works in
+# (~/Projects, ~/go, ~/.config/r3, ~/.local run-time state). Everything the
+# host later executes is read-only: ~/dots (bin, install.sh, .omp/extensions),
+# ~/.omp/{run,update,plugins,extensions}, ~/.bun/bin, ~/.cargo/bin,
+# ~/.asdf/shims, ~/.local (the omp binary and this wrapper), and the host
+# auto-update state ~/.cache/omp/update-* (masked with /dev/null so a sandbox
+# cannot forge the stamp). Mounts are applied in order, so a later read-only
+# bind always shadows an earlier writable one.
+#
+# ~/dots is read-only inside the sandbox, because it holds the wrapper, the
+# host-executed install script and the git-bot-identity extension source the
+# host broker runs from. Set OMP_SANDBOX_DOTS_RW=1 to develop the dotfiles from
+# inside the sandbox; only then is ~/dots bound writable.
+#
 # Bot identity: the git-bot-identity extension's secrets stay on the host. This
 # wrapper starts the extension's broker (broker.ts) as a host process and binds
 # its grant socket at /run/gbi/grant.sock. The sandbox also gets the
@@ -102,6 +120,32 @@ if [ -n "${OMP_NO_SANDBOX:-}" ]; then
   exec "$real_omp" "$@"
 fi
 
+# Same switch as omp's own auto-update. Read it from the config file first: a
+# full `omp config get` boots the binary, and this runs on the launch path. An
+# unset or unreadable value means no. The file parse is only a fast path; the
+# binary is the fallback whenever the file does not name the key.
+update_auto_enabled() {
+  local file value
+  for file in "$HOME/.omp/config.yml" "$HOME/.omp/agent/config.yml" "$HOME/dots/.omp/config.yml"; do
+    [ -r "$file" ] || continue
+    value=$(awk '
+      /^[[:space:]]*update:[[:space:]]*$/ { in_update = 1; next }
+      in_update && /^[[:space:]]*auto:[[:space:]]*/ {
+        sub(/^[[:space:]]*auto:[[:space:]]*/, "")
+        sub(/[[:space:]]*(#.*)?$/, "")
+        print
+        exit
+      }
+      in_update && /^[^[:space:]#]/ { in_update = 0 }
+    ' "$file" 2>/dev/null) || value=""
+    case "$value" in
+    true) return 0 ;;
+    false) return 1 ;;
+    esac
+  done
+  [ "$("$real_omp" config get update.auto 2>/dev/null)" = "true" ]
+}
+
 # In-sandbox auto-update is off (the install tree is mounted read-only), so the
 # host does it instead. Detached: a download never delays the launch, and the
 # next launch picks up the new binary. OMP_SANDBOX is set for an agent shell
@@ -120,9 +164,10 @@ omp_host_update() {
     last=$(cat "$stamp" 2>/dev/null) || last=0
   fi
   case "$last" in '' | *[!0-9]*) last=0 ;; esac
+  # Claim/check the interval before reading any config: an update is only due
+  # once per interval, so the config lookup is skipped on almost every launch.
   [ $((now - last)) -ge "$interval" ] || return 0
-  # Same switch as omp's own auto-update; an unset or unreadable value means no.
-  [ "$("$real_omp" config get update.auto 2>/dev/null)" = "true" ] || return 0
+  update_auto_enabled || return 0
   mkdir -p "$cache_dir" || return 0
   # The updater targets the first `omp` on PATH; keep it off the wrapper symlink
   # (see the `omp update` block above).
@@ -157,23 +202,14 @@ if [ -z "$bwrap_bin" ] || [ ! -x "$bwrap_bin" ]; then
   exit 126
 fi
 
-# .zshenv reads the API keys from the login keyring, but the sandbox has no
-# D-Bus. Resolve them once here, on the host, when the caller's environment
-# does not already carry them (an agent shell inside omp inherits them).
-if command -v secret-tool >/dev/null 2>&1; then
-  if [ -z "${NEURALWATT_API_KEY:-}" ]; then
-    NEURALWATT_API_KEY=$(secret-tool lookup service neuralwatt-api-key 2>/dev/null) || NEURALWATT_API_KEY=""
-    [ -n "$NEURALWATT_API_KEY" ] && export NEURALWATT_API_KEY
-  fi
-  if [ -z "${ANTHROPIC_OAUTH_TOKEN:-}" ]; then
-    ANTHROPIC_OAUTH_TOKEN=$(secret-tool lookup service anthropic-oauth-token 2>/dev/null) || ANTHROPIC_OAUTH_TOKEN=""
-    [ -n "$ANTHROPIC_OAUTH_TOKEN" ] && export ANTHROPIC_OAUTH_TOKEN
-  fi
-fi
-
 home_dir=$HOME
 uid=$(id -u)
 runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$uid}
+
+case "${OMP_SANDBOX_DOTS_RW:-}" in
+1 | true | yes) dots_rw=1 ;;
+*) dots_rw=0 ;;
+esac
 
 cleanup_paths=()
 # The bot broker is a host child process, so it outlives a sandbox that exits
@@ -195,8 +231,112 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+# A SIGKILLed sandbox leaves its /tmp directories behind. Reap the ones whose
+# owner pid is gone and that are over a day old; the names carry the pid so no
+# extra marker file is needed inside the GPG homes. Live sandboxes are kept
+# even when old.
+sweep_stale_tmp() {
+  local dir base pid mtime now
+  now=$(date +%s)
+  for dir in "${TMPDIR:-/tmp}"/omp-sandbox-*; do
+    [ -d "$dir" ] || continue
+    [ -O "$dir" ] || continue
+    base=${dir##*/omp-sandbox-}
+    pid=${base%%-*}
+    case "$pid" in '' | *[!0-9]*) continue ;; esac
+    [ "$pid" = "$$" ] && continue
+    kill -0 "$pid" 2>/dev/null && continue
+    mtime=$(stat -c %Y "$dir" 2>/dev/null) || continue
+    [ $((now - mtime)) -gt 86400 ] || continue
+    rm -rf -- "$dir"
+  done
+}
+sweep_stale_tmp
+
+# Bot access. The extension's secrets stay on the host: this wrapper starts its
+# broker, which serves grants over a 0600 socket, and stages only public
+# material for the sandbox. Any failure degrades to no bot access; it never
+# falls back to mounting the creds dir and never runs omp unsandboxed.
+#
+# Launched first, before the secret-tool and keyring staging below, so the
+# broker's own boot (a Bun start plus gpg/config probes) overlaps that work.
+creds_dir=$home_dir/.config/git-bot-identity
+gbi_tmp=""
+gbi_sock=""
+bot_gpg_home=""
+bot_extra_socket=""
+if [ -f "$creds_dir/config.json" ]; then
+  gbi_tmp=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gbi.XXXXXX") || gbi_tmp=""
+  if [ -z "$gbi_tmp" ]; then
+    warn "cannot create the bot broker directory; continuing without bot access"
+  else
+    chmod 700 "$gbi_tmp"
+    cleanup_paths+=("$gbi_tmp")
+    # The broker sits next to this script in the dotfiles checkout. Try the
+    # repo path first, then the common install locations, so a moved checkout
+    # degrades to a warning instead of a broken launch.
+    broker_ts=""
+    for ext_root in \
+      "$(dirname "$script_path")/../.omp/extensions/git-bot-identity" \
+      "$home_dir/dots/.omp/extensions/git-bot-identity" \
+      "$home_dir/.omp/extensions/git-bot-identity"; do
+      if [ -f "$ext_root/broker.ts" ]; then
+        broker_ts=$(readlink -f "$ext_root/broker.ts") || broker_ts=""
+        break
+      fi
+    done
+    if [ -z "$broker_ts" ]; then
+      warn "git-bot-identity broker.ts not found; continuing without bot access"
+    else
+      gbi_sock=$gbi_tmp/grant.sock
+      BUN_BE_BUN=1 "$real_omp" "$broker_ts" \
+        --socket "$gbi_sock" \
+        --creds-dir "$creds_dir" \
+        --view-dir /run/gbi </dev/null >>"$gbi_tmp/broker.log" 2>&1 &
+      broker_pid=$!
+      # Bounded wait: a hung broker must not hold the launch. 20 ms steps keep
+      # the launch's quantisation under one scheduler tick, 250 of them cap at
+      # the previous 5 s.
+      wait_ticks=0
+      while [ ! -S "$gbi_sock" ] && [ "$wait_ticks" -lt 250 ]; do
+        kill -0 "$broker_pid" 2>/dev/null || break
+        sleep 0.02
+        wait_ticks=$((wait_ticks + 1))
+      done
+      if [ -S "$gbi_sock" ]; then
+        # Same content lib/neutralize.ts writeDenyConfig writes: an empty
+        # credential helper, so git cannot retrieve credentials.
+        printf '[credential]\n\thelper =\n' >"$gbi_tmp/deny-gitconfig"
+        chmod 600 "$gbi_tmp/deny-gitconfig"
+      else
+        warn "git-bot-identity broker did not start; continuing without bot access"
+        kill "$broker_pid" 2>/dev/null
+        wait "$broker_pid" 2>/dev/null || true
+        broker_pid=""
+        gbi_sock=""
+      fi
+    fi
+  fi
+else
+  warn "git-bot-identity is not configured; continuing without bot access"
+fi
+
+# .zshenv reads the API keys from the login keyring, but the sandbox has no
+# D-Bus. Resolve them once here, on the host, when the caller's environment
+# does not already carry them (an agent shell inside omp inherits them).
+if command -v secret-tool >/dev/null 2>&1; then
+  if [ -z "${NEURALWATT_API_KEY:-}" ]; then
+    NEURALWATT_API_KEY=$(secret-tool lookup service neuralwatt-api-key 2>/dev/null) || NEURALWATT_API_KEY=""
+    [ -n "$NEURALWATT_API_KEY" ] && export NEURALWATT_API_KEY
+  fi
+  if [ -z "${ANTHROPIC_OAUTH_TOKEN:-}" ]; then
+    ANTHROPIC_OAUTH_TOKEN=$(secret-tool lookup service anthropic-oauth-token 2>/dev/null) || ANTHROPIC_OAUTH_TOKEN=""
+    [ -n "$ANTHROPIC_OAUTH_TOKEN" ] && export ANTHROPIC_OAUTH_TOKEN
+  fi
+fi
+
 # Fresh, writable GNUPGHOME: public keyring plus shadowed card stubs only.
-gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-gpg.XXXXXX") || {
+gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gpg.XXXXXX") || {
   warn "cannot create the sandbox GPG home"
   exit 1
 }
@@ -231,7 +371,7 @@ fi
 # is missing there, so the daemon's spawn fails with "spawnRaw /bin/sh: ENOENT".
 # Private servers spawn in this session's own namespace, where the cwd bind
 # exists.
-overlay=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-config.XXXXXX") || {
+overlay=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-config.XXXXXX") || {
   warn "cannot create the sandbox config overlay"
   exit 1
 }
@@ -240,76 +380,12 @@ printf 'update:\n  auto: false\nmcp:\n  shared: false\n' >"$overlay"
 
 extra_socket=$(env -u GNUPGHOME gpgconf --list-dirs agent-extra-socket 2>/dev/null) || extra_socket=""
 
-# Bot access. The extension's secrets stay on the host: this wrapper starts its
-# broker, which serves grants over a 0600 socket, and stages only public
-# material for the sandbox. Any failure degrades to no bot access; it never
-# falls back to mounting the creds dir and never runs omp unsandboxed.
-creds_dir=$home_dir/.config/git-bot-identity
-gbi_tmp=""
-gbi_sock=""
-bot_gpg_home=""
-bot_extra_socket=""
-if [ -f "$creds_dir/config.json" ]; then
-  gbi_tmp=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-gbi.XXXXXX") || gbi_tmp=""
-  if [ -z "$gbi_tmp" ]; then
-    warn "cannot create the bot broker directory; continuing without bot access"
-  else
-    chmod 700 "$gbi_tmp"
-    cleanup_paths+=("$gbi_tmp")
-    # The broker sits next to this script in the dotfiles checkout. Try the
-    # repo path first, then the common install locations, so a moved checkout
-    # degrades to a warning instead of a broken launch.
-    broker_ts=""
-    for ext_root in \
-      "$(dirname "$script_path")/../.omp/extensions/git-bot-identity" \
-      "$home_dir/dots/.omp/extensions/git-bot-identity" \
-      "$home_dir/.omp/extensions/git-bot-identity"; do
-      if [ -f "$ext_root/broker.ts" ]; then
-        broker_ts=$(readlink -f "$ext_root/broker.ts") || broker_ts=""
-        break
-      fi
-    done
-    if [ -z "$broker_ts" ]; then
-      warn "git-bot-identity broker.ts not found; continuing without bot access"
-    else
-      gbi_sock=$gbi_tmp/grant.sock
-      BUN_BE_BUN=1 "$real_omp" "$broker_ts" \
-        --socket "$gbi_sock" \
-        --creds-dir "$creds_dir" \
-        --view-dir /run/gbi </dev/null >>"$gbi_tmp/broker.log" 2>&1 &
-      broker_pid=$!
-      # Bounded wait: a hung broker must not hold the launch.
-      wait_tenths=0
-      while [ ! -S "$gbi_sock" ] && [ "$wait_tenths" -lt 50 ]; do
-        kill -0 "$broker_pid" 2>/dev/null || break
-        sleep 0.1
-        wait_tenths=$((wait_tenths + 1))
-      done
-      if [ -S "$gbi_sock" ]; then
-        # Same content lib/neutralize.ts writeDenyConfig writes: an empty
-        # credential helper, so git cannot retrieve credentials.
-        printf '[credential]\n\thelper =\n' >"$gbi_tmp/deny-gitconfig"
-        chmod 600 "$gbi_tmp/deny-gitconfig"
-      else
-        warn "git-bot-identity broker did not start; continuing without bot access"
-        kill "$broker_pid" 2>/dev/null
-        wait "$broker_pid" 2>/dev/null || true
-        broker_pid=""
-        gbi_sock=""
-      fi
-    fi
-  fi
-else
-  warn "git-bot-identity is not configured; continuing without bot access"
-fi
-
 # Bot signing: gpg inside the sandbox talks to the host bot gpg-agent through
 # its restricted extra socket. Two staged keyrings keep signing and listing
 # separate: /run/gbi/gnupg holds public keys only (so `gpg -K` there lists no
 # secret keys, and signature verification works), while /run/gbi/gnupg-sign
 # additionally gets the forwarded agent socket for write/native grants.
 bot_gpg_sign_home=""
-bot_extra_socket=""
 bot_agent_socket_sandbox=""
 if [ -S "$gbi_sock" ] && [ -d "$creds_dir/gnupg" ]; then
   if command -v gpg-connect-agent >/dev/null 2>&1 && command -v gpgconf >/dev/null 2>&1; then
@@ -317,27 +393,27 @@ if [ -S "$gbi_sock" ] && [ -d "$creds_dir/gnupg" ]; then
     gpg-connect-agent --homedir "$creds_dir/gnupg" /bye >/dev/null 2>&1 || true
     bot_extra_socket=$(gpgconf --homedir "$creds_dir/gnupg" --list-dirs agent-extra-socket 2>/dev/null) || bot_extra_socket=""
     if [ -n "$bot_extra_socket" ] && [ -S "$bot_extra_socket" ]; then
-      bot_gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-bot-gpg.XXXXXX") || bot_gpg_home=""
+      bot_gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-bot-gpg.XXXXXX") || bot_gpg_home=""
       if [ -n "$bot_gpg_home" ]; then
         chmod 700 "$bot_gpg_home"
         cleanup_paths+=("$bot_gpg_home")
-        bot_gpg_sign_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-bot-sign.XXXXXX") || bot_gpg_sign_home=""
+        bot_gpg_sign_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-bot-sign.XXXXXX") || bot_gpg_sign_home=""
         if [ -n "$bot_gpg_sign_home" ]; then
           chmod 700 "$bot_gpg_sign_home"
           cleanup_paths+=("$bot_gpg_sign_home")
         else
           warn "cannot create the bot signing keyring; bot commits will not sign"
         fi
-        for keydb in pubring.kbx trustdb.gpg; do
-          if [ -f "$creds_dir/gnupg/$keydb" ]; then
-            cp -p "$creds_dir/gnupg/$keydb" "$bot_gpg_home/$keydb"
-            chmod 600 "$bot_gpg_home/$keydb"
-            if [ -n "$bot_gpg_sign_home" ]; then
-              cp -p "$creds_dir/gnupg/$keydb" "$bot_gpg_sign_home/$keydb"
-              chmod 600 "$bot_gpg_sign_home/$keydb"
-            fi
+        # Only the public keyring: gpg recreates trustdb.gpg on demand, and a
+        # stale trust database would only import stale trust decisions.
+        if [ -f "$creds_dir/gnupg/pubring.kbx" ]; then
+          cp -p "$creds_dir/gnupg/pubring.kbx" "$bot_gpg_home/pubring.kbx"
+          chmod 600 "$bot_gpg_home/pubring.kbx"
+          if [ -n "$bot_gpg_sign_home" ]; then
+            cp -p "$creds_dir/gnupg/pubring.kbx" "$bot_gpg_sign_home/pubring.kbx"
+            chmod 600 "$bot_gpg_sign_home/pubring.kbx"
           fi
-        done
+        fi
         # gpg derives the socket directory from a hash of the homedir string,
         # so ask gpgconf for the agent-socket path inside the sandbox instead
         # of guessing. XDG_RUNTIME_DIR mirrors the value the sandbox will see.
@@ -361,7 +437,7 @@ fi
 # `omp`; otherwise ~/.local/bin/omp (the wrapper symlink) re-enters bwrap.
 # A one-entry shim directory shadows only omp, so ~/.local/bin stays on PATH
 # for uv and friends. The host directory is bound at a fixed path below.
-shim_dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-bin.XXXXXX") || {
+shim_dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-bin.XXXXXX") || {
   warn "cannot create the sandbox bin shim"
   exit 1
 }
@@ -398,6 +474,9 @@ bwrap_args=(
   --ro-bind /etc /etc
   --proc /proc
   --dev /dev
+  # bwrap's --dev leaves /dev/shm a plain 0755 directory under the caller's
+  # umask, so shared memory (Python multiprocessing, Chrome) needs the 1777
+  # tmpfs remounted here.
   --perms 1777 --tmpfs /dev/shm
   --tmpfs /tmp
   --tmpfs /run
@@ -409,16 +488,49 @@ bwrap_args=(
 add_ro() { [ -e "$1" ] && bwrap_args+=(--ro-bind "$1" "$1"); }
 add_rw() { [ -e "$1" ] && bwrap_args+=(--bind "$1" "$1"); }
 
-[ -d /opt ] && bwrap_args+=(--ro-bind /opt /opt)
-[ -d /sys ] && bwrap_args+=(--ro-bind /sys /sys)
+# /run is a fresh tmpfs, so every directory the sockets need must be created.
+# Track them so the human and bot signing paths do not emit the same --dir.
+runtime_dirs=""
+add_0700_dir() {
+  case " $runtime_dirs " in *" $1 "*) return 0 ;; esac
+  runtime_dirs="$runtime_dirs $1"
+  bwrap_args+=(--perms 0700 --dir "$1")
+}
 
-# Workspace. ~/dots is writable because it is a checkout agents work in; the
-# gh config inside it is masked, and ~/.config/gh is not mounted at all.
-add_rw "$home_dir/.omp"
-add_rw "$home_dir/Projects"
-add_rw "$home_dir/dots"
+add_ro /opt
+add_ro /sys
+
+# Workspace. ~/dots holds host-executed code (this wrapper, install.sh, the
+# bot broker's extension source), so it is read-only unless the caller opts in
+# to developing the dotfiles from inside. The gh config inside it is masked
+# even then: it carries the human's GitHub token.
+if [ "$dots_rw" = 1 ]; then
+  add_rw "$home_dir/dots"
+else
+  add_ro "$home_dir/dots"
+fi
 if [ -d "$home_dir/dots/.config/gh" ]; then
   bwrap_args+=(--tmpfs "$home_dir/dots/.config/gh")
+fi
+add_rw "$home_dir/Projects"
+add_rw "$home_dir/go"
+
+# omp's state tree: read-only as a whole (run/ holds the host daemon token,
+# plugins/ and extensions/ are host-executed code), with only the directories
+# omp actually writes bound back writable: session/transcript/memory databases
+# and blobs in agent/, the log stream, caches, debug readiness files, isolated
+# worktrees under wt/, and the snap-compaction savings ledger.
+if [ -d "$home_dir/.omp" ]; then
+  bwrap_args+=(--ro-bind "$home_dir/.omp" "$home_dir/.omp")
+  for state_dir in agent logs cache debug wt; do
+    add_rw "$home_dir/.omp/$state_dir"
+  done
+  add_rw "$home_dir/.omp/snapcompact-savings.jsonl"
+  # Session-owner locks and the memory store take write locks at startup.
+  add_rw "$home_dir/.omp/run/session-owners"
+  add_rw "$home_dir/.omp/run/mnemopi"
+  # MCP tool-list cache (SQLite); the rest of run/daemon stays read-only.
+  add_rw "$home_dir/.omp/run/daemon/modules/mcp"
 fi
 
 # Agent toolchains. ~/.local is read-only: it holds the omp binary and the
@@ -426,19 +538,39 @@ fi
 # ~/.config/git-bot-identity is deliberately absent: the bot broker below
 # exposes only its socket and public material, never the creds dir.
 add_rw "$home_dir/.config/r3"
-add_rw "$home_dir/.cache"
-add_rw "$home_dir/.bun"
-add_rw "$home_dir/.cargo"
-add_rw "$home_dir/go"
-add_rw "$home_dir/.asdf"
+
+# Caches: the tree is read-only except the package/build caches tools rewrite.
+# ~/.cache/omp is writable for omp's own databases, but the host auto-update
+# stamp/log/lock are masked with /dev/null so a sandbox cannot forge or suppress
+# the host update. /dev/null also covers the not-yet-created case.
+if [ -d "$home_dir/.cache" ]; then
+  bwrap_args+=(--ro-bind "$home_dir/.cache" "$home_dir/.cache")
+  for cache_dir in uv pip bun go-build ms-playwright omp codebase-memory-mcp; do
+    add_rw "$home_dir/.cache/$cache_dir"
+  done
+  if [ -d "$home_dir/.cache/omp" ]; then
+    for update_file in update-stamp update.log update.lock; do
+      bwrap_args+=(--ro-bind /dev/null "$home_dir/.cache/omp/$update_file")
+    done
+  fi
+fi
+
+# Toolchain trees are read-only apart from the package caches builds fill.
+# Binaries and shims (~/.bun/bin, ~/.cargo/bin, ~/.asdf/shims) stay read-only:
+# they are on the host PATH, so a planted entry would run as the human.
+add_ro "$home_dir/.bun"
+add_rw "$home_dir/.bun/install/cache"
+add_ro "$home_dir/.cargo"
+add_rw "$home_dir/.cargo/registry"
+add_rw "$home_dir/.cargo/git"
+add_ro "$home_dir/.asdf"
 if [ -d "$home_dir/.local" ]; then
   bwrap_args+=(--ro-bind "$home_dir/.local" "$home_dir/.local")
   bwrap_args+=(--tmpfs "$home_dir/.local/share/keyrings")
   # Data that interactive tools rewrite as they run: zoxide's database,
   # direnv's allow-list, and the per-tool directories inside ~/.local/state.
   for writable in state share/zoxide share/direnv; do
-    [ -e "$home_dir/.local/$writable" ] &&
-      bwrap_args+=(--bind "$home_dir/.local/$writable" "$home_dir/.local/$writable")
+    add_rw "$home_dir/.local/$writable"
   done
 fi
 
@@ -461,7 +593,7 @@ bwrap_args+=(--unsetenv GNUPGHOME)
 
 # gpg-agent's restricted extra socket, at the path the client expects.
 if [ -n "$extra_socket" ] && [ -S "$extra_socket" ]; then
-  bwrap_args+=(--perms 0700 --dir "$runtime_dir/gnupg")
+  add_0700_dir "$runtime_dir/gnupg"
   bwrap_args+=(--bind "$extra_socket" "$runtime_dir/gnupg/S.gpg-agent")
 fi
 
@@ -504,25 +636,42 @@ else
   bwrap_args+=(--unsetenv GPG_TTY)
 fi
 
-# Run from the caller's directory, bound writable so omp can work on it. A
-# project often sits directly in $HOME (~/the-g-house), so a cwd under the home
-# tmpfs is bound too: only that one tree appears, not the dotfiles and key
-# material the masks above removed. The paths that would expose them are
-# refused: $HOME itself (and any ancestor of it, /home included) and a cwd that
-# contains or is one of the private dirs. The supported workspaces (~/Projects,
-# ~/dots, ~/.omp) are already mounted, so a cwd inside them resolves either way.
+# Run from the caller's directory. A project often sits directly in $HOME
+# (~/the-g-house), so a cwd under the home tmpfs is bound too: only that one
+# tree appears, not the dotfiles and key material the masks above removed. The
+# paths that would expose them are refused: $HOME itself (and any ancestor of
+# it, /home included) and a cwd that contains or is one of the private dirs.
+# A cwd already inside a tree mounted above needs no extra bind: the tree's
+# bind (read-only or writable) already decided its access, and re-binding it
+# would re-expose a read-only path writable.
 cwd_bind=1
-case "$PWD" in
-"$home_dir" | / | /home | /tmp | /run | /dev | /proc | /sys | /usr | /etc) cwd_bind=0 ;;
+[ -d "$PWD" ] || cwd_bind=0
+# Resolve the physical path: a cwd that is a symlinked dotfile (~/.config/nvim
+# -> ~/dots/...) must inherit the target tree's access, not get a fresh rw bind
+# over a read-only mount or a secret directory.
+pwd_real=$(readlink -f "$PWD" 2>/dev/null) || pwd_real=$PWD
+case "$pwd_real" in
+"$home_dir" | / | /home | /tmp | /run | /dev | /proc | /sys | /usr | /etc | /opt) cwd_bind=0 ;;
 esac
-for secret in "$home_dir/.gnupg" "$home_dir/.ssh" "$home_dir/.local" \
+for secret in "$human_gpg" "$home_dir/.gnupg" "$home_dir/.ssh" "$home_dir/.local" \
   "$home_dir/.config/gh" "$home_dir/.config/git-bot-identity" \
   "$home_dir/.cc-safety-net"; do
-  case "$secret/" in "$PWD/"*) cwd_bind=0 ;; esac
+  [ -n "$secret" ] || continue
+  # A cwd inside a secret dir would bind the real files back in; a cwd that is
+  # an ancestor of one would bind the whole tree.
+  case "$pwd_real" in "$secret" | "$secret/"*) cwd_bind=0 ;; esac
+  case "$secret/" in "$pwd_real/"*) cwd_bind=0 ;; esac
 done
 # A cwd inside the bot creds dir would bind the dir back in, secrets included.
-case "$PWD/" in "$home_dir/.config/git-bot-identity/"*) cwd_bind=0 ;; esac
-[ -d "$PWD" ] || cwd_bind=0
+case "$pwd_real/" in "$home_dir/.config/git-bot-identity/"*) cwd_bind=0 ;; esac
+
+cwd_mounted=0
+for root in "$home_dir/Projects" "$home_dir/dots" "$home_dir/go" \
+  "$home_dir/.omp" "$home_dir/.cache" "$home_dir/.bun" "$home_dir/.cargo" \
+  "$home_dir/.asdf" "$home_dir/.local" "$home_dir/.config/r3" \
+  "$home_dir/.oh-my-zsh" "$home_dir/.agents" "$home_dir/.diagram-design"; do
+  case "$pwd_real/" in "$root/"*) cwd_mounted=1; break ;; esac
+done
 
 bwrap_args+=(--ro-bind "$overlay" /run/omp-sandbox-config.yml)
 bwrap_args+=(--ro-bind "$shim_dir" /run/omp-sandbox-bin)
@@ -530,29 +679,43 @@ bwrap_args+=(--ro-bind "$shim_dir" /run/omp-sandbox-bin)
 # ~/dots is mounted at its real path, so the dotfile symlinks the tmpfs home
 # dropped can be recreated with --symlink. Scan the two levels that hold them
 # (~ and ~/.config) instead of hardcoding names, so a new dots link appears in
-# the sandbox without touching this script. ~/.config/gh is the one exclusion:
-# it carries the human's GitHub token. ~/.local is a bind (not scanned here),
-# and .ssh/.kube/.claude/etc. never match a link into ~/dots.
-for link in "$home_dir"/* "$home_dir"/.[!.]* "$home_dir/.config"/*; do
-  [ -L "$link" ] || continue
-  case "$link" in
-  "$home_dir/.config/gh") continue ;;
-  # Never re-expose the bot creds dir, even if it is a symlink into ~/dots.
-  "$home_dir/.config/git-bot-identity") continue ;;
-  esac
-  target=$(readlink -f "$link" 2>/dev/null) || continue
-  case "$target" in
-  "$home_dir/dots" | "$home_dir/dots/"*) ;;
-  *) continue ;;
-  esac
-  bwrap_args+=(--symlink "$target" "$link")
-done
+# the sandbox without touching this script. One find per directory reports the
+# link target directly; only relative targets need the slow readlink. The one
+# exclusion is ~/.config/gh, which carries the human's GitHub token.
+scan_dots_links() {
+  local dir=$1 link target
+  [ -d "$dir" ] || return 0
+  while IFS=$'\t' read -r link target; do
+    [ -n "$link" ] || continue
+    case "$link" in
+    "$home_dir/.config/gh") continue ;;
+    # Never re-expose the bot creds dir, even if it is a symlink into ~/dots.
+    "$home_dir/.config/git-bot-identity") continue ;;
+    esac
+    case "$target" in
+    /*) ;;
+    *) target=$(readlink -f "$link" 2>/dev/null) || continue ;;
+    esac
+    case "$target" in
+    "$home_dir/dots" | "$home_dir/dots/"*) ;;
+    *) continue ;;
+    esac
+    bwrap_args+=(--symlink "$target" "$link")
+  done < <(find "$dir" -maxdepth 1 -type l -printf '%p\t%l\n' 2>/dev/null)
+}
+scan_dots_links "$home_dir"
+scan_dots_links "$home_dir/.config"
 
-# Bind the cwd after the symlinks: a cwd that is itself a dots symlink
-# (~/.config/nvim) is then mounted over the target instead of colliding with the
-# symlink creation.
+# Bind the cwd after the symlinks, so --chdir follows a cwd that is itself a
+# dots symlink (~/.config/nvim) into the mounted target.
 if [ "$cwd_bind" = 1 ]; then
-  bwrap_args+=(--bind "$PWD" "$PWD" --chdir "$PWD")
+  if [ "$cwd_mounted" = 1 ]; then
+    # The physical path exists inside its mount; the textual one may be a
+    # symlink that the sandbox only recreates for dots links.
+    bwrap_args+=(--chdir "$pwd_real")
+  else
+    bwrap_args+=(--bind "$PWD" "$PWD" --chdir "$PWD")
+  fi
 fi
 
 # Bot access: the host broker's socket plus public-only material. The creds dir
@@ -581,9 +744,8 @@ if [ -S "$gbi_sock" ]; then
     # derives inside the sandbox; `.extra` is not what a client dials.
     if [ -n "$bot_agent_socket_sandbox" ]; then
       bot_sock_dir=$(dirname "$bot_agent_socket_sandbox")
-      bwrap_args+=(--perms 0700 --dir "$runtime_dir/gnupg")
-      [ "$bot_sock_dir" = "$runtime_dir/gnupg" ] ||
-        bwrap_args+=(--perms 0700 --dir "$bot_sock_dir")
+      add_0700_dir "$runtime_dir/gnupg"
+      [ "$bot_sock_dir" = "$runtime_dir/gnupg" ] || add_0700_dir "$bot_sock_dir"
       bwrap_args+=(--bind "$bot_extra_socket" "$bot_agent_socket_sandbox")
     fi
     # Plain path fallback for clients that skip the hashed socket dir.
@@ -591,13 +753,47 @@ if [ -S "$gbi_sock" ]; then
   fi
 fi
 
+# A grant taken in the caller's shell exports the bot PAT through
+# GIT_CONFIG_VALUE_n, and identity/ssh overrides follow the same route; none
+# of them may cross into the sandbox. bwrap --unsetenv cannot glob, so drop
+# them from the inherited environment here. The grant path re-adds them per
+# git call.
+for var in "${!GIT_@}"; do
+  case "$var" in
+  GIT_CONFIG_* | GIT_AUTHOR_* | GIT_COMMITTER_* | GIT_BOT_* | GIT_SSH_COMMAND)
+    unset "$var"
+    ;;
+  esac
+done
+
 # A no-op run through the same namespace separates a bwrap setup failure
 # (userns disabled, uid map refused, a bind source vanished) from omp's own
-# exit status. Never fall through to an unsandboxed omp.
-if ! "$bwrap_bin" "${bwrap_args[@]}" -- /bin/true; then
-  warn "the sandbox could not start (bubblewrap/user namespaces/uid map); refusing to run omp unsandboxed"
-  warn "fix bubblewrap, or set OMP_NO_SANDBOX=1 to run omp directly"
-  exit 125
+# exit status. Never fall through to an unsandboxed omp. The arguments include
+# per-launch temp paths, so hash them with those normalised: a matching stamp
+# means this exact mount table already worked once. A failure is never cached.
+probe_key=$(
+  {
+    printf '%s\n' "$bwrap_bin"
+    stat -c %Y "$bwrap_bin"
+    printf '%s\n' "${bwrap_args[@]}"
+  } | sed -E 's#omp-sandbox-[^[:space:]]*#omp-sandbox-TMP#g' |
+    sha256sum | cut -d' ' -f1
+) || probe_key=""
+probe_file=${XDG_CACHE_HOME:-$HOME/.cache}/omp/sandbox-probe
+probe_ok=0
+if [ -n "$probe_key" ] && [ -r "$probe_file" ]; then
+  [ "$(cat "$probe_file" 2>/dev/null)" = "$probe_key" ] && probe_ok=1
+fi
+if [ "$probe_ok" = 0 ]; then
+  if ! "$bwrap_bin" "${bwrap_args[@]}" -- /bin/true; then
+    warn "the sandbox could not start (bubblewrap/user namespaces/uid map); refusing to run omp unsandboxed"
+    warn "fix bubblewrap, or set OMP_NO_SANDBOX=1 to run omp directly"
+    exit 125
+  fi
+  if [ -n "$probe_key" ]; then
+    mkdir -p "$(dirname "$probe_file")" 2>/dev/null &&
+      printf '%s\n' "$probe_key" >"$probe_file" 2>/dev/null || true
+  fi
 fi
 
 if [ -n "${OMP_SANDBOX_EXEC:-}" ]; then
