@@ -9,3 +9,4 @@ coder-bin
 lens-bin
 claude-code
 bitwarden-cli-bin
+bambustudio-bin
