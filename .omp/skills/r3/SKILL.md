@@ -53,9 +53,10 @@ links, and end the turn:
 bash {command: "r3 watch <id> --timeout 0", async: true, timeout: 0}
 ```
 
-Its output wakes the session when the user acts; never poll. Handle the exit as the guide says,
-then watch again. Exit 0 means the user archived the diff: the round ends, and you archive the
-page.
+Its output wakes the session when the user acts; never poll. The job's exit starts your next
+turn on its own, so the turn ends there; `wait` just holds this one open. Handle the exit as the
+guide says, then watch again. Exit 0 means the user archived the diff: the round ends, and you
+archive the page.
 
 A watch dies when the session restarts. When the user says there is feedback, or when you
 resume a round with no watch running, run `r3 comment fetch <id>` first.
