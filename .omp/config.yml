@@ -12,7 +12,7 @@ modelRoles:
   vision: neuralwatt/qwen-3.8-27b:off
   default: neuralwatt/deepseek-v4.1-flash:auto
   memory: neuralwatt/deepseek-v4.1-flash-flex:low
-  judge: neuralwatt/mammoth-1
+  judge: neuralwatt/bison-1
   web: web/exa
 cycleOrder:
   - smol
@@ -91,6 +91,10 @@ task:
   eager: always
   batch: true
   structured: true
+  # implement-spec runs main → ticket lead → seam worker, so a lead must be
+  # allowed one more generation. omp 19.4 lowered the default to 1, which
+  # stops the lead from spawning its seams.
+  maxRecursionDepth: 2
   enableEffort: true
   maxEffort: medium
   showResolvedModelBadge: true
@@ -505,7 +509,6 @@ plan:
 goal:
   enabled: false
 commands:
-  enableClaudeUser: false
   enableClaudeProject: false
 debug:
   enabled: false

@@ -48,7 +48,7 @@ autolearn:
 # deep-merges: an unnamed role keeps the base config's non-flex id. `memory` is
 # already flex in the base config, so it is not repeated. Two NeuralWatt models
 # have no flex variant and stay inherited: `gemma-4-31b` (the tiny, commit and
-# vision fallback) and `mammoth-1` (the judge decision model).
+# vision fallback) and `bison-1` (the judge decision model).
 modelRoles:
   slow: neuralwatt/mimo-v2.6-pro-flex:auto
   plan: neuralwatt/mimo-v2.6-pro-flex:auto
@@ -126,10 +126,12 @@ skills:
 # restated here, and opencode and opencode-go are added.
 #
 # The five appended ids are discovery sources, not model providers: `claude`,
-# `codex`, `gemini`, `github` and `agents` (the `.agent[s]` root). When the
-# workspace is an untrusted repository, the PR-review job clones a PR head,
-# everything those providers contribute (skills, MCP servers, hooks, commands,
-# context files, settings) is attacker-controlled, so none of them may load.
+# `codex`, `agents` (the `.agent[s]` root), and `agents-md`/`claude-md` (the
+# standalone project AGENTS.md and CLAUDE.md files). When the workspace is an
+# untrusted repository, the PR-review job clones a PR head, everything those
+# providers contribute (skills, MCP servers, hooks, commands, context files,
+# settings) is attacker-controlled, so none of them may load. `gemini` and
+# `github` are gone: omp 19.3 removed those discovery sources.
 disabledProviders:
   - opencode
   - opencode-go
@@ -138,9 +140,22 @@ disabledProviders:
   - lm-studio
   - claude
   - codex
-  - gemini
-  - github
   - agents
+  - agents-md
+  - claude-md
+
+# `disabledProviders: native` would also remove the pod's own user-level
+# AGENTS.md and RULES.md, so drop only the native provider's project files. This
+# covers `.omp/AGENTS.md`; the providers above cover every other source. The
+# match is by file name, at every directory depth.
+disabledExtensions:
+  - context-file:project:AGENTS.md
+  - context-file:project:CLAUDE.md
+
+# A project .mcp.json/mcp.json would start an attacker-chosen MCP server. The
+# pod's own servers come from ~/.omp/agent/mcp.json, which this leaves alone.
+mcp:
+  enableProjectConfig: false
 
 # --- ask -----------------------------------------------------------------------
 # `0` (the default) means an unattended `ask` call never returns: the session
