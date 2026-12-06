@@ -1,6 +1,10 @@
 [hub]
     protocol = https
 
+[url "git@github.com:"]
+    insteadOf = https://github.com/
+    insteadOf = http://github.com/
+
 [user]
     email = 1491414+TomGrozev@users.noreply.github.com
     name = Tom Grozev
