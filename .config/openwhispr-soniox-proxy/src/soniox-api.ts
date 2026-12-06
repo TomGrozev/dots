@@ -4,6 +4,7 @@ import {
   internalError,
   upstreamError,
 } from "./errors.ts";
+import { resolveModel } from "./models.ts";
 import type {
   SonioxCreateTranscriptionRequest,
   SonioxFile,
@@ -12,6 +13,16 @@ import type {
 } from "./types.ts";
 
 export type SonioxResourceKind = "transcriptions" | "files";
+
+export type SpeechRequest = {
+  text: string;
+  voice: string;
+  language: string;
+  audioFormat: string;
+  speed?: number;
+  sampleRate?: number;
+  bitrate?: number;
+};
 
 export type SonioxApi = {
   uploadFile(audioBlob: Blob): Promise<string>;
@@ -23,12 +34,15 @@ export type SonioxApi = {
   getTranscription(transcriptionId: string): Promise<SonioxTranscription>;
   getTranscript(transcriptionId: string): Promise<SonioxTranscript>;
   deleteResource(resource: SonioxResourceKind, id: string): Promise<void>;
+  generateSpeech(input: SpeechRequest): Promise<Response>;
 };
 
 export type SonioxApiOptions = {
   apiKey: string;
   baseUrl?: string;
   model?: string;
+  ttsBaseUrl?: string;
+  ttsModel?: string;
   fetchFn?: typeof fetch;
 };
 
@@ -41,7 +55,9 @@ export function createSonioxApi(options: SonioxApiOptions): SonioxApi {
   const {
     apiKey,
     baseUrl = config.SONIOX_API_BASE,
-    model = config.SONIOX_MODEL,
+    model,
+    ttsBaseUrl = config.SONIOX_TTS_API_BASE,
+    ttsModel,
     fetchFn = fetch,
   } = options;
 
@@ -93,7 +109,7 @@ export function createSonioxApi(options: SonioxApiOptions): SonioxApi {
     async createTranscription({ fileId, language, terms }): Promise<string> {
       const body: SonioxCreateTranscriptionRequest = {
         file_id: fileId,
-        model,
+        model: model ?? (await resolveModel("stt", apiKey, fetchFn)),
         enable_speaker_diarization: false,
       };
       if (language && language !== "auto") {
@@ -136,6 +152,29 @@ export function createSonioxApi(options: SonioxApiOptions): SonioxApi {
         throw internalError("Soniox transcript returned no tokens array");
       }
       return data;
+    },
+
+    async generateSpeech(input): Promise<Response> {
+      const body: Record<string, unknown> = {
+        model: ttsModel ?? (await resolveModel("tts", apiKey, fetchFn)),
+        text: input.text,
+        voice: input.voice,
+        language: input.language,
+        audio_format: input.audioFormat,
+      };
+      if (input.speed !== undefined) body.speed = input.speed;
+      if (input.sampleRate !== undefined) body.sample_rate = input.sampleRate;
+      if (input.bitrate !== undefined) body.bitrate = input.bitrate;
+
+      const res = await fetchFn(`${ttsBaseUrl}/tts`, {
+        method: "POST",
+        headers: { ...authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        throw await fromUpstreamResponse(res, "Soniox speech generation failed");
+      }
+      return res;
     },
 
     async deleteResource(resource, id): Promise<void> {

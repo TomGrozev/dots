@@ -1,5 +1,5 @@
 [Unit]
-Description=OpenAI-compatible Soniox STT proxy for OpenWhispr
+Description=OpenAI-compatible Soniox STT/TTS proxy for OpenWhispr
 After=network.target
 
 [Service]

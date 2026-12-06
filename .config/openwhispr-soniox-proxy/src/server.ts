@@ -2,22 +2,28 @@
 // Local changes: GET /v1/models, because OpenWhispr's "Test Connection" probes
 // it before accepting a Custom transcription endpoint; upstream only served
 // POST /v1/audio/transcriptions. SONIOX_REGION picks the regional API domain.
+// The proxy also serves POST /v1/audio/speech and discovers the newest Soniox
+// STT/TTS model instead of pinning a version.
 import { config } from "./config.ts";
-import { handleRequest, TRANSCRIPTION_PATH } from "./handler.ts";
+import { extractApiKey } from "./form.ts";
+import { handleRequest, SPEECH_PATH, TRANSCRIPTION_PATH } from "./handler.ts";
+import { currentModel, resolveModel } from "./models.ts";
 
 const MODELS_PATH = "/v1/models";
 
 const server = Bun.serve({
   port: config.PORT,
   hostname: config.HOST,
-  fetch: (req) => {
+  fetch: async (req) => {
     const { pathname } = new URL(req.url);
     if (req.method === "GET" && pathname === MODELS_PATH) {
-      // The proxy ignores the requested model (Soniox async is fixed via
-      // SONIOX_MODEL), so advertising that id is enough for the app's check.
+      // A key lets the list reflect Soniox's newest model, so the app's picker
+      // follows releases too. Without one, advertise the fallback.
+      const apiKey = extractApiKey(req);
+      if (apiKey) await resolveModel("stt", apiKey);
       return Response.json({
         object: "list",
-        data: [{ id: config.SONIOX_MODEL, object: "model", owned_by: "soniox" }],
+        data: [{ id: currentModel("stt"), object: "model", owned_by: "soniox" }],
       });
     }
     return handleRequest(req);
@@ -26,6 +32,8 @@ const server = Bun.serve({
 
 console.log(
   `[soniox-proxy] region=${config.SONIOX_REGION} upstream=${config.SONIOX_API_BASE} ` +
-    `listening on http://${server.hostname}:${server.port}` +
-    `${TRANSCRIPTION_PATH} (models: ${MODELS_PATH})`,
+    `tts=${config.SONIOX_TTS_API_BASE} listening on http://${server.hostname}:${server.port} ` +
+    `(${TRANSCRIPTION_PATH}, ${SPEECH_PATH}, ${MODELS_PATH}; ` +
+    `stt=${config.SONIOX_MODEL ?? `auto→${config.SONIOX_MODEL_FALLBACK}`}, ` +
+    `tts=${config.SONIOX_TTS_MODEL ?? `auto→${config.SONIOX_TTS_MODEL_FALLBACK}`})`,
 );
