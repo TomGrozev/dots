@@ -52,8 +52,11 @@ autolearn:
 modelRoles:
   slow: neuralwatt/mimo-v2.6-pro-flex:auto
   plan: neuralwatt/mimo-v2.6-pro-flex:auto
-  review: neuralwatt/mimo-v2.6-pro-flex:auto
-  designer: neuralwatt/mimo-v2.6-pro-flex:auto
+  # mimo-v2.6-pro accepts only the `high` effort. Reviewer and designer
+  # subagents cap effort below that and fail with a RangeError, so they run on
+  # glm-5.3, which accepts low, high and max.
+  review: neuralwatt/glm-5.3-flex:high
+  designer: neuralwatt/glm-5.3-flex:high
   task: neuralwatt/deepseek-v4.1-flash-flex:auto
   smol: neuralwatt/deepseek-v4.1-flash-flex:low
   tiny: neuralwatt/qwen3.6-35b-flex:off
@@ -89,10 +92,10 @@ retry:
     writer:
       - neuralwatt/deepseek-v4.1-flash-flex:low
     review:
-      - neuralwatt/mimo-v2.6-pro-flex:high
       - neuralwatt/glm-5.3-flex:high
+      - neuralwatt/deepseek-v4.1-flash-flex:high
     designer:
-      - neuralwatt/glm-5.3-flex:high
+      - neuralwatt/deepseek-v4.1-flash-flex:high
     advisor:
       - neuralwatt/qwen3.6-35b-flex:high
 
