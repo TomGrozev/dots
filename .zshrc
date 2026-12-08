@@ -1,7 +1,8 @@
-if [[ -z "$ZELLIJ" ]] && [[ "${ZELLIJ_AUTOATTACH:-1}" != "0" ]] && [[ "$TERM" != "dumb" ]] && command -v zellij &>/dev/null; then
+if [[ -z "$ZELLIJ" && -z "$REX_SESSION" && -z "$REX_BLOCK" ]] && [[ "${ZELLIJ_AUTOATTACH:-1}" != "0" ]] && [[ "$TERM" != "dumb" ]] && command -v zellij &>/dev/null; then
   # Auto-attach to (or create) the main session. No kill-on-wedge heuristic:
   # a slow `list-sessions` on a loaded host must never destroy a session holding
   # live work. ZELLIJ_AUTOATTACH=0 opts out (scripts, non-interactive shells).
+  # Rex is already a multiplexer, so its blocks (REX_SESSION/REX_BLOCK) skip it.
   zellij attach -c main
   exit
 fi
