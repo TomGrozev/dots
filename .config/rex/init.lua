@@ -1,3 +1,13 @@
+-- Same keys as the Zellij config: Alt+hjkl moves between panes and
+-- Alt+Shift+h/l between tabs. Rex has no focus-or-tab action, so h/l stop at
+-- the window edge instead of crossing into the next tab.
+rex.bind("alt+h", "pane.focus.left")
+rex.bind("alt+j", "pane.focus.down")
+rex.bind("alt+k", "pane.focus.up")
+rex.bind("alt+l", "pane.focus.right")
+rex.bind("alt+shift+h", "client.tab.previous")
+rex.bind("alt+shift+l", "client.tab.next")
+
 -- Rex ships no rule for omp. omp reports its own resume command over OSC 7577
 -- as `<launcher> --restore <session file> [launch flags]`, so this rule lets
 -- Rex bring an omp pane back into its session after a restart.
