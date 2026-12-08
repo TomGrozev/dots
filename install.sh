@@ -688,6 +688,20 @@ if [ "$UNAME_OS" = "darwin" ] && [ "$AGENT_POD" != "true" ] && [ "${DEVCONTAINER
   fi
 fi
 
+# --- Restore the Rex theme (macOS) ---
+# Rex keeps imported themes only in its app preferences, as JSON in a data
+# value, so .config/rex/themes.json is written back there and its first theme
+# becomes the dark theme. Rex reads preferences at launch: quit it first.
+if [ "$UNAME_OS" = "darwin" ] && [ "$AGENT_POD" != "true" ] && [ "${DEVCONTAINER:-}" != "true" ] &&
+  [ -d /Applications/Rex.app ]; then
+  echo ""
+  echo "Restoring the Rex theme..."
+  rex_themes="$DOTFILES_DIR/.config/rex/themes.json"
+  defaults write com.superlogical.rex Workspace.customThemes -data "$(jq -c . "$rex_themes" | xxd -p | tr -d '\n')" &&
+    defaults write com.superlogical.rex Workspace.darkThemeID -string "$(jq -r '.[0].id' "$rex_themes")" ||
+    echo "  WARNING: could not restore the Rex theme"
+fi
+
 # --- Schedule the background update check ---
 # dots-update --check writes the count that the prompt and Noctalia's updates
 # widget read, so one scheduled run keeps both current. A host without the
