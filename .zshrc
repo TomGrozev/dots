@@ -7,6 +7,11 @@ if [[ -z "$ZELLIJ" && -z "$REX_SESSION" && -z "$REX_BLOCK" ]] && [[ "${ZELLIJ_AU
   exit
 fi
 
+# Rex has no config setting for terminal colors, so each block sets its own.
+if [[ -n "$REX_BLOCK" && -r ~/.config/rex/nord.json ]] && command -v rex &>/dev/null; then
+  rex do com.superlogical.terminal.set_theme --args @"$HOME/.config/rex/nord.json" &>/dev/null &!
+fi
+
 # Enable Powerlevel10k instant prompt. Should stay close to the top of ~/.zshrc.
 # Initialization code that may require console input (password prompts, [y/n]
 # confirmations, etc.) must go above this block; everything else may go below.

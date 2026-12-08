@@ -333,7 +333,7 @@ if [ "$AGENT_POD" != "true" ]; then
   echo ""
   echo "Creating .config symlinks..."
 
-  config_dirs=(btop gh ghostty nvim yazi zellij)
+  config_dirs=(btop gh ghostty nvim rex yazi zellij)
 
   # The Polar Hyprland desktop only exists on Arch desktops; macOS,
   # devcontainers, agent pods and headless hosts get none of its configs or
