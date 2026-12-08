@@ -6,8 +6,8 @@
  * the bot. Transport and identity are expressed entirely through git's
  * command-line config scope env vars (GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n /
  * GIT_CONFIG_VALUE_n), which git applies at `-c` precedence — above global and
- * repo config — so `url.<https-with-token>.insteadOf` makes existing SSH remotes
- * go HTTPS-with-token for omp's calls only. No per-call config file is written;
+ * repo config, so `url.<https-with-token>.insteadOf` makes existing SSH and
+ * plain-HTTPS remotes go HTTPS-with-token for omp's calls only. No per-call config file is written;
  * the token never lands on disk.
  *
  * The Co-authored-by trailer is NOT an env var — git has no trailer env. It is
@@ -86,6 +86,9 @@ export function buildBotEnv(config: BotEnvConfig, dir?: string): Record<string, 
 	pairs.push(
 		[tokenInsteadOf, "git@github.com:"],
 		[tokenInsteadOf, "ssh://git@github.com/"],
+		// Agent pods (Kelos) clone over plain HTTPS; without this a push finds no
+		// credential and fails at the neutral askpass.
+		[tokenInsteadOf, "https://github.com/"],
 		["core.hooksPath", join(base, "hooks")],
 		// Last so it beats any of the above and any repo-local config.
 		...HARDENING_CONFIG_PAIRS,

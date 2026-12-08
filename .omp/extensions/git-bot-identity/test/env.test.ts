@@ -67,6 +67,10 @@ describe("buildBotEnv", () => {
 			"url.https://x-access-token:github_pat_testtoken@github.com/.insteadOf",
 			"ssh://git@github.com/",
 		]);
+		expect(pairs).toContainEqual([
+			"url.https://x-access-token:github_pat_testtoken@github.com/.insteadOf",
+			"https://github.com/",
+		]);
 		expect(pairs.map(([key]) => key)).toContain("core.hooksPath");
 		expect(env.GIT_CONFIG_COUNT).toBe(String(pairs.length));
 	});
