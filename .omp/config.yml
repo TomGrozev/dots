@@ -3,13 +3,13 @@ modelRoles:
   plan: anthropic/claude-opus-5-5:auto
   task: neuralwatt/deepseek-v4.1-flash:auto
   smol: neuralwatt/deepseek-v4.1-flash:low
-  tiny: neuralwatt/qwen3.6-35b-fast:off
+  tiny: neuralwatt/qwen4-35b:off
   writer: neuralwatt/glm-5.3-flash:low
   review: anthropic/claude-opus-5-5:medium
   designer: anthropic/claude-opus-5-5:auto
-  commit: neuralwatt/qwen3.6-35b-fast:off
+  commit: neuralwatt/qwen4-35b:off
   advisor: neuralwatt/glm-5.3-flash:low
-  vision: neuralwatt/qwen-3.8-27b:off
+  vision: neuralwatt/qwen4-35b:off
   default: neuralwatt/deepseek-v4.1-flash:auto
   memory: neuralwatt/deepseek-v4.1-flash-flex:low
   judge: neuralwatt/bison-1
@@ -477,7 +477,7 @@ retry:
       - neuralwatt/glm-5.3-flash:high
     smol:
       - neuralwatt/glm-5.3-flash:low
-      - neuralwatt/qwen3.6-35b:high
+      - neuralwatt/qwen4-35b:high
     tiny:
       - neuralwatt/gemma-4-31b:low
     writer:
@@ -492,7 +492,7 @@ retry:
     commit:
       - neuralwatt/gemma-4-31b:low
     advisor:
-      - neuralwatt/qwen3.6-35b:high
+      - neuralwatt/qwen4-35b:high
     vision:
       - neuralwatt/gemma-4-31b:off
     # No judge chain: omp's judgment path never reads retry.fallbackChains, and it
