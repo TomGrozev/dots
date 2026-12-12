@@ -23,6 +23,11 @@ builtin = "Nord"
 enable_builtin_templates = true
 builtin_ids = ["qt"]
 
+# Rexia (unofficial Rex client, on trial) reads its palette from this output.
+[theme.templates.user.rexia]
+input_path = "/usr/share/rexia/noctalia/rexia.toml"
+output_path = "~/.config/rexia/noctalia.toml"
+
 [wallpaper]
 enabled = true
 fill_mode = "crop"
