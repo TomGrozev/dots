@@ -5,7 +5,7 @@
 # Zellij WASM plugins (downloaded by install.sh)
 .config/zellij/plugins/
 
-# git-bot-identity dev deps (bun install inside .omp/extensions/git-bot-identity/)
+# commit-as-me dev deps (bun install inside .omp/extensions/commit-as-me/)
 node_modules/
 package-lock.json
 

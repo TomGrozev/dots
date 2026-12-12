@@ -150,11 +150,16 @@ disabledProviders:
 
 # `disabledProviders: native` would also remove the pod's own user-level
 # AGENTS.md and RULES.md, so drop only the native provider's project files. This
-# covers `.omp/AGENTS.md`; the providers above cover every other source. The
-# match is by file name, at every directory depth.
+# covers `.omp/AGENTS.md`; the providers above cover every other source. Ids are
+# matched as named: a context-file id matches the file name at every directory
+# depth, an extension-module id matches an extension directory.
 disabledExtensions:
   - context-file:project:AGENTS.md
   - context-file:project:CLAUDE.md
+  # The pod commits as the agent account through plain git config, which
+  # install.sh bakes from ~/.config/git-bot-identity/; the commit-as-me extension
+  # is built for a human at the keyboard and stays unloaded here.
+  - extension-module:commit-as-me
 
 # A project .mcp.json/mcp.json would start an attacker-chosen MCP server. The
 # pod's own servers come from ~/.omp/agent/mcp.json, which this leaves alone.

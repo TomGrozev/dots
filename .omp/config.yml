@@ -189,7 +189,7 @@ bash:
     - match: security dump-keychain*
       approval: deny
     # Agents reached the human's GitHub token from the keyring and pushed with it
-    # (2026-11-24). git-bot-identity strips credentials from the env only, so deny
+    # (2026-11-24). commit-as-me strips credentials from the env only, so deny
     # the commands that fetch, switch or re-inject credentials by hand.
     - match: "*gh auth token*"
       approval: deny

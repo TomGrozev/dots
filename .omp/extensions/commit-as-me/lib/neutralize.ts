@@ -1,24 +1,19 @@
 /**
- * Credential neutralization: the block-by-default spine of the extension.
+ * Credential neutralization: strip GitHub credentials from the omp process env.
  *
  * Security here comes from REMOVING credentials, not from classifying
- * commands. Instead of only injecting bot creds on write-class bash calls,
- * we strip every GitHub-reaching credential from the omp process environment
- * at load, so every child — bash, the eval kernel, subagent shells — is born
- * credential-neutral. Credentials are RE-GRANTED only on a classified,
- * configured write.
- *
- * Removing, rather than classifying, is what covers the two holes a
- * classify-only model cannot: the eval kernel and absolute-path invocations
- * (`/usr/bin/git push`) each bypass any command-dispatch shim, but neither
- * can conjure a credential that the environment never carried. The shell
- * shim (lib/shim.ts) is pure UX — it explains a blocked write with guidance
- * text — not a security boundary; the stripped environment is the real gate.
+ * commands: the eval kernel, subagent shells and absolute-path invocations
+ * (`/usr/bin/git push`) all bypass any command classifier, but none can
+ * conjure a credential the environment never carried. At load the omp process
+ * env is neutralized, so every child born afterwards (the bash tool's
+ * subprocess, the persistent eval kernel, task-subagent shells) inherits
+ * stripped credentials. Public reads still work; every write and private read
+ * fails closed. (Empirically verified.)
  *
  * Fail-closed guarantees, empirically verified:
  *  - a bogus GH_TOKEN forces `gh` to 401 over any secret keyring;
  *  - SSH_AUTH_SOCK unset/empty + GIT_SSH_COMMAND=false + a neutral
- *    GIT_CONFIG_GLOBAL + GIT_TERMINAL_PROMPT=0 make git writes, SSH, and
+ *    GIT_CONFIG_GLOBAL + GIT_TERMINAL_PROMPT=0 make git writes, SSH and
  *    private-HTTPS fail closed, while anonymous public HTTPS reads still work.
  *
  * Pure/leaf module: the ONLY side effect is the file write inside
@@ -42,7 +37,7 @@ export function denyConfigContent(): string {
 
 /**
  * Command-line-scope git config applied to EVERY environment the extension
- * builds (granted envs and the neutral overlay). Command scope is applied after
+ * builds. Command scope is applied after
  * local config, so these beat a hostile repo's `.git/config`:
  *  - `core.fsmonitor=false` disables a repo-nominated fsmonitor hook, which git
  *    would otherwise run as the caller during a plain `git status`;
@@ -71,29 +66,20 @@ export function hardeningConfigEnv(): Record<string, string> {
 
 /** Paths the neutral overlay is built around. */
 interface NeutralPaths {
-	/** Directory holding the UX shim; prepended to PATH. */
-	shimDir: string;
 	/** Path to the deny config file wired in as GIT_CONFIG_GLOBAL. */
 	denyConfigPath: string;
 	/** Empty GnuPG home handed to git so it never reaches the real keyring. */
 	gnupgHome: string;
-	/** Original PATH value the shim dir is prepended onto. */
-	realPath: string;
-	/** Unix-socket path of the in-process grant server (see lib/grant-server.ts).
-	 * Carried to every shell so the shim can ask the server for a grant — the
-	 * answer (bot creds) travels only over the socket, never a file on disk. */
-	grantSock: string;
 }
 
 /**
- * Compose the deny overlay applied to every child the extension spawns. Every
- * value is a string; the caller deletes SSH_AUTH_SOCK from process.env as
- * well (the overlay's empty value disables the agent for bash-overlay use).
+ * Compose the deny overlay applied to the omp process env and to every child
+ * spawned with an explicit env. The caller also deletes SSH_AUTH_SOCK from
+ * `process.env` as well (the empty value below covers only explicit-env
+ * spawns).
  */
 export function neutralBaseEnv(p: NeutralPaths): Record<string, string> {
 	return {
-		PATH: `${p.shimDir}:${p.realPath}`,
-		GBI_GRANT_SOCK: p.grantSock,
 		// System config is out of the trust boundary: /etc/gitconfig could
 		// re-add an insteadOf, ssh command, or credential helper the overlay
 		// exists to strip.
