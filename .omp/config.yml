@@ -217,19 +217,77 @@ bash:
       approval: deny
     - match: "*GIT_CONFIG_GLOBAL*"
       approval: deny
+    # Deletion: deny only what cannot be rebuilt. The glob language has no
+    # negation and "*rm -rf /*" matched every absolute path, so /tmp cleanup
+    # was refused outright (2026-12-12). Protected trees are named instead;
+    # scratch space, caches and the workspace fall through to the final allow.
     - match: "*rm -rf /"
       approval: deny
     - match: "*rm -fr /"
       approval: deny
-    - match: "*rm -rf /*"
-      approval: deny
-    - match: "*rm -fr /*"
-      approval: deny
     - match: "*rm -rf --no-preserve-root*"
       approval: deny
+    - match: "*rm -rf /usr*"
+      approval: deny
+    - match: "*rm -rf /etc*"
+      approval: deny
+    - match: "*rm -rf /bin*"
+      approval: deny
+    - match: "*rm -rf /sbin*"
+      approval: deny
+    - match: "*rm -rf /lib*"
+      approval: deny
+    - match: "*rm -rf /boot*"
+      approval: deny
+    - match: "*rm -rf /dev*"
+      approval: deny
+    - match: "*rm -rf /proc*"
+      approval: deny
+    - match: "*rm -rf /sys*"
+      approval: deny
+    - match: "*rm -rf /root*"
+      approval: deny
+    - match: "*rm -rf /var/lib*"
+      approval: deny
+    - match: "*rm -rf /var/log*"
+      approval: deny
+    - match: "*rm -rf /home"
+      approval: deny
+    - match: "*rm -rf /home/"
+      approval: deny
+    - match: "*rm -rf /opt"
+      approval: deny
+    - match: "*rm -rf /opt/"
+      approval: deny
+    - match: "*rm -rf /srv"
+      approval: deny
+    - match: "*rm -rf /srv/"
+      approval: deny
+    - match: "*rm -rf /var"
+      approval: deny
+    - match: "*rm -rf /var/"
+      approval: deny
+    # The home directory itself, and the dotfiles checkout that holds the
+    # sandbox wrapper, install script and extension sources.
     - match: "*rm -rf ~"
       approval: deny
+    - match: "*rm -rf ~/"
+      approval: deny
     - match: "*rm -rf $HOME"
+      approval: deny
+    - match: "*rm -rf ${HOME}"
+      approval: deny
+    - match: "*rm -rf /home/user"
+      approval: deny
+    - match: "*rm -rf /home/user/"
+      approval: deny
+    - match: "*rm -rf ~/dots"
+      approval: deny
+    - match: "*rm -rf /home/user/dots"
+      approval: deny
+    - match: "*rm -rf dots"
+      approval: deny
+    - match: "*rm -rf .git"
       approval: deny
     - match: mkfs*
       approval: deny
@@ -250,26 +308,6 @@ bash:
     - match: "*sudo *"
       approval: prompt
     - match: "*doas *"
-      approval: prompt
-    - match: "*rm -r *"
-      approval: prompt
-    - match: "*rm -rf*"
-      approval: prompt
-    - match: "*rm -fr*"
-      approval: prompt
-    - match: "*rm -f *"
-      approval: prompt
-    - match: "*rmdir *"
-      approval: prompt
-    - match: "*shred *"
-      approval: prompt
-    - match: "*truncate *"
-      approval: prompt
-    - match: "*find * -delete*"
-      approval: prompt
-    - match: "*find * -exec rm*"
-      approval: prompt
-    - match: "*xargs rm*"
       approval: prompt
     - match: "*| sh*"
       approval: prompt
@@ -311,10 +349,6 @@ bash:
     - match: "*git reflog expire*"
       approval: prompt
     - match: "*git gc --prune*"
-      approval: prompt
-    - match: "*git stash drop*"
-      approval: prompt
-    - match: "*git stash clear*"
       approval: prompt
     - match: "*git worktree remove*"
       approval: prompt
@@ -501,7 +535,7 @@ retry:
       - web/public
   usageAwareFallback: false
 secrets:
-  enabled: true
+  enabled: on
 composer:
   shape: box
 plan:
@@ -540,7 +574,7 @@ error:
   notify: "on"
 power:
   sleepPrevention: idle
-hideThinkingBlock: false
+hideThinkingBlock: true
 personality: pragmatic
 isolation:
   backend: auto

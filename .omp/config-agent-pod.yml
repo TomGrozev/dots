@@ -252,19 +252,69 @@ bash:
     - match: "security dump-keychain*"
       approval: deny
     # --- Catastrophic commands: yolo bypasses omp's critical guard, restated here ---
+    # "*rm -rf /*" matched every absolute path, so cleanup in /tmp was denied
+    # too; each protected tree is named instead (2026-12-12).
     - match: "*rm -rf /"
       approval: deny
     - match: "*rm -fr /"
       approval: deny
-    - match: "*rm -rf /*"
-      approval: deny
-    - match: "*rm -fr /*"
-      approval: deny
     - match: "*rm -rf --no-preserve-root*"
+      approval: deny
+    - match: "*rm -rf /usr*"
+      approval: deny
+    - match: "*rm -rf /etc*"
+      approval: deny
+    - match: "*rm -rf /bin*"
+      approval: deny
+    - match: "*rm -rf /sbin*"
+      approval: deny
+    - match: "*rm -rf /lib*"
+      approval: deny
+    - match: "*rm -rf /boot*"
+      approval: deny
+    - match: "*rm -rf /dev*"
+      approval: deny
+    - match: "*rm -rf /proc*"
+      approval: deny
+    - match: "*rm -rf /sys*"
+      approval: deny
+    - match: "*rm -rf /root*"
+      approval: deny
+    - match: "*rm -rf /var/lib*"
+      approval: deny
+    - match: "*rm -rf /var/log*"
+      approval: deny
+    - match: "*rm -rf /var"
+      approval: deny
+    - match: "*rm -rf /var/"
+      approval: deny
+    - match: "*rm -rf /opt"
+      approval: deny
+    - match: "*rm -rf /opt/"
+      approval: deny
+    - match: "*rm -rf /srv"
+      approval: deny
+    - match: "*rm -rf /srv/"
       approval: deny
     - match: "*rm -rf ~"
       approval: deny
+    - match: "*rm -rf ~/"
+      approval: deny
     - match: "*rm -rf $HOME"
+      approval: deny
+    - match: "*rm -rf ${HOME}"
+      approval: deny
+    - match: "*rm -rf /home/user"
+      approval: deny
+    - match: "*rm -rf /home/user/"
+      approval: deny
+    - match: "*rm -rf ~/dots"
+      approval: deny
+    - match: "*rm -rf /home/user/dots"
+      approval: deny
+    - match: "*rm -rf dots"
+      approval: deny
+    - match: "*rm -rf .git"
       approval: deny
     - match: "mkfs*"
       approval: deny
