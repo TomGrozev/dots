@@ -24,6 +24,7 @@ zellij
 yazi
 poppler
 github-cli
+forgejo-cli
 nodejs
 npm
 bun
