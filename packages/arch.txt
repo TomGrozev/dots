@@ -81,3 +81,4 @@ age
 git-lfs
 direnv
 openscad
+rex

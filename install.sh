@@ -103,6 +103,45 @@ if [ -f /etc/arch-release ] && [ "$AGENT_POD" != "true" ]; then
   echo "Installing Arch packages..."
   # One password prompt here covers every root step in this script.
   prime_sudo
+
+  # Rex (rex in packages/arch.txt) comes from Superlogical's own signed pacman
+  # repository, set up the way their installer does it:
+  # https://www.superlogical.com/rex/docs/linux/installation
+  # The repo's keys are trusted once here; a later rex-keyring package rotates
+  # them. rex.conf is written only after the keys are trusted, because its
+  # presence is what marks this setup done.
+  if [ ! -f /etc/pacman.d/rex.conf ]; then
+    echo "  Adding the Rex pacman repository..."
+    rex_key="$(mktemp)"
+    rex_gnupg="$(mktemp -d)"
+    curl -fsSL https://pkgs.superlogical.com/rex/keys/rex.asc -o "$rex_key"
+    # The first fingerprint after each non-revoked pub line is a key to trust.
+    rex_fprs="$(gpg --homedir "$rex_gnupg" --show-keys --with-colons "$rex_key" |
+      awk -F: '$1 == "pub" { want = ($2 != "r") } $1 == "fpr" && want { print $10; want = 0 }')"
+    if [ -z "$rex_fprs" ]; then
+      echo "  ERROR: no usable key in https://pkgs.superlogical.com/rex/keys/rex.asc" >&2
+      exit 1
+    fi
+    sudo pacman-key --init
+    sudo pacman-key --add "$rex_key"
+    for fpr in $rex_fprs; do
+      sudo pacman-key --lsign-key "$fpr"
+    done
+    rm -rf "$rex_key" "$rex_gnupg"
+    sudo tee /etc/pacman.d/rex.conf >/dev/null <<'EOF'
+[rex]
+SigLevel = Required DatabaseRequired
+Server = https://pkgs.superlogical.com/rex/arch/stable/$arch
+EOF
+    grep -qxF 'Include = /etc/pacman.d/rex.conf' /etc/pacman.conf ||
+      echo 'Include = /etc/pacman.d/rex.conf' | sudo tee -a /etc/pacman.conf >/dev/null
+  fi
+  # The -S below needs the [rex] package list. Fetching it is a full -Syu, as Arch
+  # requires: -Sy followed by -S would be a partial upgrade.
+  if [ ! -f /var/lib/pacman/sync/rex.db ]; then
+    sudo pacman -Syu --noconfirm
+  fi
+
   sudo pacman -S --needed --noconfirm - <"$DOTFILES_DIR/packages/arch.txt"
 
   # AUR packages go through yay; bootstrap it from the prebuilt yay-bin when absent.
@@ -114,6 +153,14 @@ if [ -f /etc/arch-release ] && [ "$AGENT_POD" != "true" ]; then
     rm -rf "$yay_build"
   fi
   yay -S --needed --noconfirm - <"$DOTFILES_DIR/packages/aur.txt"
+
+  # The personal Rex server: a per-user rex.socket plus lingering, so it starts
+  # at boot and Rex clients find it. Safe to rerun. /usr/bin/rex is named because
+  # the units point at whichever binary runs this, and an older manual install in
+  # ~/.local/bin would win on PATH. Needs a user systemd, which a chroot lacks.
+  if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    /usr/bin/rex server install
+  fi
 fi
 
 # --- GTK / icon theming (Arch desktop only) ---
