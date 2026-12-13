@@ -554,23 +554,33 @@ if [ "$AGENT_POD" != "true" ]; then
     link_entry "$DOTFILES_DIR/bin/forge" "$LOCAL_BIN/forge" "~/.local/bin/forge"
     # forge push on GitHub replays the branch through the GitHub API
     # (commit-headless), because commits made through the API are signed by
-    # GitHub while a bot's local git push cannot be verified. Upstream tags no
-    # releases, so the pin is a commit; the stamp next to the binary is what
-    # makes a re-run skip the rebuild. Go is only needed for this step.
-    CH_PIN=44d85fada8403b37ad39b9a49dbfd195bd4ec845
+    # GitHub while a bot's local git push cannot be verified. Upstream ships
+    # its binaries only inside the GitHub Action's tag, so the pin is that
+    # tag's commit plus each binary's sha256; the stamp skips a re-download.
+    CH_VERSION=3.4.1
+    CH_COMMIT=d6afabfd690ea1dbdd7d368acbefd71304928699
     CH_STAMP="$LOCAL_BIN/.commit-headless.pin"
-    if [ -x "$LOCAL_BIN/commit-headless" ] && [ -f "$CH_STAMP" ] &&
-      [ "$(cat "$CH_STAMP" 2>/dev/null)" = "$CH_PIN" ] &&
-      "$LOCAL_BIN/commit-headless" version >/dev/null 2>&1; then
-      echo "  commit-headless already pinned at $CH_PIN"
-    elif ! command -v go >/dev/null 2>&1; then
-      echo "  WARNING: go not found; skipping commit-headless (forge push cannot reach GitHub without it)"
+    case "$(uname -m)" in
+    x86_64) CH_ARCH=amd64 CH_SHA=554dd52f3f6c6b4fff7b3c87c8be64635bec58888aef5eb52897bc0cada51a7b ;;
+    aarch64 | arm64) CH_ARCH=arm64 CH_SHA=3d0c48ff0cf24767f53d690cc354e2741282e471ff1ba48b4f986ca228d30a87 ;;
+    *) CH_ARCH="" ;;
+    esac
+    if [ -x "$LOCAL_BIN/commit-headless" ] && [ "$(cat "$CH_STAMP" 2>/dev/null)" = "$CH_SHA" ]; then
+      echo "  commit-headless $CH_VERSION already installed"
+    elif [ -z "$CH_ARCH" ] || [ "$(uname -s)" != Linux ]; then
+      echo "  WARNING: no commit-headless build for $(uname -sm); forge push cannot reach GitHub"
     else
-      echo "  Installing commit-headless ($CH_PIN)..."
-      if GOBIN="$LOCAL_BIN" go install "github.com/DataDog/commit-headless@$CH_PIN"; then
-        printf '%s\n' "$CH_PIN" >"$CH_STAMP"
+      echo "  Installing commit-headless $CH_VERSION ($CH_ARCH)..."
+      ch_tmp="$LOCAL_BIN/.commit-headless.tmp"
+      if curl -fsSL -o "$ch_tmp" \
+        "https://raw.githubusercontent.com/DataDog/commit-headless/$CH_COMMIT/dist/commit-headless-linux-$CH_ARCH" &&
+        [ "$(sha256sum "$ch_tmp" | awk '{print $1}')" = "$CH_SHA" ]; then
+        chmod 755 "$ch_tmp"
+        mv "$ch_tmp" "$LOCAL_BIN/commit-headless"
+        printf '%s\n' "$CH_SHA" >"$CH_STAMP"
       else
-        echo "  WARNING: go install commit-headless failed; forge push will refuse on GitHub"
+        rm -f "$ch_tmp"
+        echo "  WARNING: commit-headless download or checksum failed; forge push will refuse on GitHub"
       fi
     fi
     # git-adopt is the human's counterpart: git finds git-adopt on PATH, so

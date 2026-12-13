@@ -1,6 +1,5 @@
 base-devel
 git
-go
 zsh
 curl
 openssh
