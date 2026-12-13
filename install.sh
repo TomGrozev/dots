@@ -81,20 +81,29 @@ pod_json_value() {
 
 # Pods sign with the agent account's own key, not the human's, so bake plain
 # git config from the read-only files a secret mounts at ~/.config/omp-agent/,
-# the same layout as a host: config.json (github.user, github.email,
-# human.name, human.email), github/token, and github/signing-key.asc (an
-# armored passphrase-less secret key; a host keeps a gnupg dir instead). Nothing
-# secret is copied into a config file: the credential helper reads the token
-# file at call time, and the key is imported into the pod's own keyring.
-# GitHub only.
+# the same layout as a host: config.json (github.*, forgejo.*, human.*), a
+# credential and an armored passphrase-less secret key per forge (github/token,
+# github/signing-key.asc, forgejo/ssh-key, forgejo/known_hosts,
+# forgejo/fj/forgejo-cli/keys.json, forgejo/signing-key.asc; a host keeps two
+# gnupg dirs instead). Nothing secret is copied into a config file: the GitHub
+# credential helper reads the token at call time, and each key is imported into
+# the pod's own keyring.
+#
+# Both forges' repositories get the account that owns them, so the Forgejo
+# identity lives in an include file that only matches Forgejo remotes.
 bake_agent_pod_git() {
   local creds_dir="$HOME/.config/omp-agent"
   local config_file="$creds_dir/config.json"
   local token_file="$creds_dir/github/token"
   local signing_key="$creds_dir/github/signing-key.asc"
+  local fj_signing_key="$creds_dir/forgejo/signing-key.asc"
+  local fj_ssh_key="$creds_dir/forgejo/ssh-key"
+  local fj_known_hosts="$creds_dir/forgejo/known_hosts"
+  local fj_keys_file="$creds_dir/forgejo/fj/forgejo-cli/keys.json"
   local wiring_dir="$HOME/.config/agent-git"
   local gnupg_home="${GNUPGHOME:-$HOME/.gnupg}"
   local name email human_name human_noreply q_name q_noreply fpr
+  local fj_host fj_ssh_host fj_user fj_email fj_fpr fj_url fj_data ssh_config
 
   if ! command -v node >/dev/null 2>&1; then
     echo "  WARNING: node not found; cannot read $config_file"
@@ -115,19 +124,27 @@ bake_agent_pod_git() {
     echo "  WARNING: $config_file has no github.user/github.email; user.name and user.email stay unset"
   fi
 
+  mkdir -p "$gnupg_home"
+  chmod 700 "$gnupg_home"
+
+  # Fingerprint of the key inside one armored file. Both forges' keys land in
+  # this one keyring, so listing secret keys would hand each forge whichever
+  # key sorts first; show-only reads the file without importing it.
+  pod_key_fingerprint() {
+    gpg --homedir "$gnupg_home" --batch --with-colons \
+      --import-options show-only --import "$1" 2>/dev/null |
+      awk -F: '$1 == "fpr" { print $10; exit }'
+  }
+
   if [ -r "$signing_key" ]; then
-    mkdir -p "$gnupg_home"
-    chmod 700 "$gnupg_home"
-    if gpg --homedir "$gnupg_home" --batch --quiet --import "$signing_key" 2>/dev/null; then
-      fpr=$(gpg --homedir "$gnupg_home" --batch --with-colons --list-secret-keys 2>/dev/null |
-        awk -F: '$1 == "fpr" { print $10; exit }')
-    fi
-    if [ -n "$fpr" ]; then
+    fpr=$(pod_key_fingerprint "$signing_key")
+    if [ -n "$fpr" ] && gpg --homedir "$gnupg_home" --batch --quiet --import "$signing_key" 2>/dev/null; then
       git config --global user.signingkey "$fpr"
       git config --global commit.gpgsign true
       git config --global tag.gpgSign true
-      echo "  Commit signing: $fpr"
+      echo "  Commit signing (GitHub): $fpr"
     else
+      fpr=""
       echo "  WARNING: no secret key imported from $signing_key; commits stay unsigned"
     fi
   else
@@ -166,6 +183,111 @@ EOF
     fi
   else
     echo "  WARNING: $token_file is missing or empty; git push and gh stay unauthenticated"
+  fi
+
+  # Forgejo's agent account. Its identity and signing key apply only to Forgejo
+  # remotes, so they live in an include file that the global config pulls in for
+  # each URL form Forgejo hands out (the same five bin/omp-sandbox lists): a glob
+  # cannot cover both https://host/path and the scp-like git@host:path at once.
+  fj_host=$(pod_json_value "$config_file" forgejo.host)
+  fj_ssh_host=$(pod_json_value "$config_file" forgejo.sshHost)
+  fj_user=$(pod_json_value "$config_file" forgejo.user)
+  fj_email=$(pod_json_value "$config_file" forgejo.email)
+  if [ -n "$fj_host" ] && [ -n "$fj_user" ]; then
+    [ -n "$fj_ssh_host" ] || fj_ssh_host="ssh.$fj_host"
+    if [ -z "$fj_email" ]; then
+      fj_email="$fj_user@invalid"
+      echo "  WARNING: $config_file has no forgejo.email; Forgejo commits use $fj_email"
+    fi
+
+    fj_fpr=""
+    if [ -r "$fj_signing_key" ]; then
+      fj_fpr=$(pod_key_fingerprint "$fj_signing_key")
+      if [ -z "$fj_fpr" ] ||
+        ! gpg --homedir "$gnupg_home" --batch --quiet --import "$fj_signing_key" 2>/dev/null; then
+        fj_fpr=""
+      fi
+    fi
+    if [ -n "$fj_fpr" ]; then
+      echo "  Commit signing (Forgejo): $fj_fpr"
+    else
+      echo "  WARNING: $fj_signing_key is missing or holds no secret key; Forgejo commits stay unsigned"
+    fi
+
+    cat >"$wiring_dir/gitconfig-forgejo" <<EOF
+# Written by install.sh (AGENT_POD=true): the Forgejo agent account.
+# Included only for repositories whose remote is on $fj_host.
+[user]
+	name = $fj_user
+	email = $fj_email
+EOF
+    if [ -n "$fj_fpr" ]; then
+      cat >>"$wiring_dir/gitconfig-forgejo" <<EOF
+	signingkey = $fj_fpr
+[commit]
+	gpgsign = true
+[tag]
+	gpgSign = true
+EOF
+    else
+      # Explicitly off: without this the GitHub key above would sign Forgejo
+      # commits as the wrong account.
+      cat >>"$wiring_dir/gitconfig-forgejo" <<EOF
+	signingkey =
+[commit]
+	gpgsign = false
+[tag]
+	gpgSign = false
+EOF
+    fi
+
+    for fj_url in \
+      "https://$fj_host/**" \
+      "http://$fj_host/**" \
+      "ssh://git@$fj_ssh_host/**" \
+      "git@$fj_ssh_host:*/*" \
+      "git@$fj_ssh_host:*"; do
+      git config --global "includeIf.hasconfig:remote.*.url:$fj_url.path" "$wiring_dir/gitconfig-forgejo"
+    done
+
+    # The same ssh config bin/omp-sandbox generates on a host. ssh skips a
+    # private key that is readable by others when the pod's user owns it, and
+    # the secret mount's owner and mode depend on the pod's securityContext, so
+    # a private copy is the one form ssh always accepts.
+    if [ -r "$fj_ssh_key" ] && [ -r "$fj_known_hosts" ]; then
+      mkdir -p "$HOME/.ssh"
+      chmod 700 "$HOME/.ssh"
+      install -m 600 "$fj_ssh_key" "$wiring_dir/forgejo-ssh-key"
+      printf '%s\n' "Host $fj_ssh_host" \
+        "  IdentityFile $wiring_dir/forgejo-ssh-key" \
+        '  IdentitiesOnly yes' \
+        "  UserKnownHostsFile $fj_known_hosts" \
+        '  StrictHostKeyChecking yes' >"$wiring_dir/ssh-config"
+      # ssh applies the first value it sees, so the include goes first.
+      ssh_config="$HOME/.ssh/config"
+      if ! grep -qsF "Include $wiring_dir/ssh-config" "$ssh_config"; then
+        {
+          printf 'Include %s\n\n' "$wiring_dir/ssh-config"
+          cat "$ssh_config" 2>/dev/null || true
+        } >"$ssh_config.new"
+        mv "$ssh_config.new" "$ssh_config"
+        chmod 600 "$ssh_config"
+      fi
+      echo "  Forgejo ssh: $fj_ssh_host with the agent key"
+    else
+      echo "  WARNING: $fj_ssh_key or $fj_known_hosts is missing; Forgejo git over ssh is unauthenticated"
+    fi
+
+    # fj reads its keys file only from XDG_DATA_HOME/forgejo-cli, so link the
+    # mounted one there rather than copying a token into a writable path.
+    fj_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    if [ -r "$fj_keys_file" ]; then
+      mkdir -p "$fj_data/forgejo-cli"
+      ln -sfn "$fj_keys_file" "$fj_data/forgejo-cli/keys.json"
+      echo "  fj: logged in as $fj_user on $fj_host"
+    else
+      echo "  WARNING: $fj_keys_file is missing or unreadable; fj stays signed out"
+    fi
   fi
 
   human_name=$(pod_json_value "$config_file" human.name)
