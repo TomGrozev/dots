@@ -189,8 +189,8 @@ bash:
     - match: security dump-keychain*
       approval: deny
     # Agents reached the human's GitHub token from the keyring and pushed with it
-    # (2026-11-24). commit-as-me strips credentials from the env only, so deny
-    # the commands that fetch, switch or re-inject credentials by hand.
+    # (2026-11-24). An agent's own credentials come from its agent identity, so
+    # deny the commands that fetch, switch or re-inject the human's by hand.
     - match: "*gh auth token*"
       approval: deny
     - match: "*gh auth switch*"
@@ -304,6 +304,38 @@ bash:
     - match: halt*
       approval: deny
     - match: ":(){*"
+      approval: deny
+    # --- No merges, no default-branch pushes: the human's sign-off ---
+    # Agents commit as their own identity on a branch and open a PR; Tom reviews
+    # and squash-merges it in the web UI, and that merge is his approval. So the
+    # two shapes that would land a change without him are denied outright, above
+    # the `*git push*` and `*gh pr merge*` prompts below.
+    # Glob limits: a bare `git push` whose upstream is main/master, and
+    # `git push --all` / `--mirror`, name no destination and fall through to the
+    # prompts; `*:main*`/`*:master*` also catch a branch literally called
+    # `x:main-something`, which no branch here is. The `git -*` entries cover
+    # `git -C repo push` and `git -c k=v push`, which the plain form misses.
+    - match: "*git push*origin main*"
+      approval: deny
+    - match: "*git push*origin master*"
+      approval: deny
+    - match: "*git push*:main*"
+      approval: deny
+    - match: "*git push*:master*"
+      approval: deny
+    - match: "*git -*push*origin main*"
+      approval: deny
+    - match: "*git -*push*origin master*"
+      approval: deny
+    - match: "*git -*push*:main*"
+      approval: deny
+    - match: "*git -*push*:master*"
+      approval: deny
+    - match: "*gh pr merge*"
+      approval: deny
+    - match: "*fj pr merge*"
+      approval: deny
+    - match: "*gh api*/merge*"
       approval: deny
     - match: "*sudo *"
       approval: prompt

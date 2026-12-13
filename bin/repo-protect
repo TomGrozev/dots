@@ -1,0 +1,372 @@
+#!/usr/bin/env bash
+
+# repo-protect: configure a repository so the only way into its default branch
+# is a reviewed PR, squash-merged from the forge's web UI.
+#
+# Run this as yourself, outside the sandbox: GitHub reads your own `gh` token,
+# Forgejo reads $FORGEJO_TOKEN or the token `fj auth login` saved. Agents never
+# run it and never merge; they push a branch, open a PR, and wait for your
+# approval, which is the merge.
+#
+# The forge is picked from the target's host: github.com is GitHub, the
+# configured Forgejo host or ssh host is Forgejo. Both hosts and the agent's
+# Forgejo account come from the agent config at
+# $OMP_AGENT_CONFIG_DIR/config.json, default ~/.config/omp-agent.
+#
+# Re-running is harmless: every request sets the same values.
+
+set -euo pipefail
+
+GITHUB_API=https://api.github.com
+RULESET_NAME=default-branch
+
+# The owner keeps an escape hatch: on GitHub the ruleset bypasses the repository
+# admin role, and on Forgejo branch protection leaves apply_to_admins false, so
+# you can still fix an emergency by hand. Agents have no admin role anywhere.
+GITHUB_SETTINGS='{"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false,"delete_branch_on_merge":true,"squash_merge_commit_title":"PR_TITLE","squash_merge_commit_message":"COMMIT_MESSAGES"}'
+# PR_TITLE + COMMIT_MESSAGES keeps the agents' Co-authored-by trailers, which
+# is what counts their commits toward the owner's contribution graph.
+GITHUB_RULESET='{"name":"default-branch","target":"branch","enforcement":"active","conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_code_owner_review":false,"require_last_push_approval":true,"required_review_thread_resolution":false,"allowed_merge_methods":["squash"]}}]}'
+
+FORGEJO_REPO_EDIT='{"allow_merge_commits":false,"allow_rebase":false,"allow_rebase_explicit":false,"allow_rebase_update":false,"allow_squash_merge":true,"allow_fast_forward_only_merge":false,"allow_manual_merge":false,"default_merge_style":"squash","default_delete_branch_after_merge":true}'
+# branch_name is only accepted on create; Forgejo deprecated it for edits.
+FORGEJO_PROTECT='{"enable_push":false,"enable_push_whitelist":false,"required_approvals":1,"dismiss_stale_approvals":true,"ignore_stale_approvals":false,"block_on_rejected_reviews":true,"block_on_outdated_branch":false,"enable_merge_whitelist":false,"apply_to_admins":false}'
+
+DRY_RUN=0
+TARGET=
+# Set when TARGET came from this checkout's origin, so only then is the local
+# branch a hint about the remote's default branch.
+TARGET_FROM_ORIGIN=0
+TOKEN=
+AUTH_SCHEME=
+SLUG=
+
+usage() {
+  cat <<'EOF'
+usage: repo-protect [--dry-run] [<remote-url-or-owner/repo>]
+
+Configure the repository for reviewed, squash-only pull request merges. The
+target defaults to the origin remote of the current directory; a bare
+owner/repo is taken to mean github.com. Any other host must be the configured
+Forgejo host or ssh host.
+
+  --dry-run   print the requests instead of sending them. Reads the target's
+              public state without credentials to shape the output, so
+              visibility and the default branch can be unknown.
+
+GitHub needs `gh auth login`; Forgejo needs $FORGEJO_TOKEN or fj's saved token.
+EOF
+}
+
+die() {
+  printf 'repo-protect: %s\n' "$*" >&2
+  exit 1
+}
+
+# The Forgejo host, its ssh host and the agent's account name come from the
+# agent config; a missing forgejo section leaves them empty, which makes a
+# Forgejo target unsupported rather than guessing a host.
+config_dir=${OMP_AGENT_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omp-agent}
+config=$config_dir/config.json
+FORGEJO_HOST=
+FORGEJO_SSH_HOST=
+FORGEJO_AGENT=
+FORGEJO_API=
+if [ -r "$config" ]; then
+  command -v jq >/dev/null 2>&1 || die "jq is required but was not found on PATH"
+  forgejo_fields=$(jq -r '(.forgejo // {}) |
+    [(.host // ""), (.sshHost // ""), (.user // "")] | @tsv' "$config" 2>/dev/null) ||
+    die "cannot parse $config as JSON"
+  IFS=$'\t' read -r FORGEJO_HOST FORGEJO_SSH_HOST FORGEJO_AGENT <<<"$forgejo_fields"
+  if [ -n "$FORGEJO_HOST" ]; then
+    FORGEJO_API="https://$FORGEJO_HOST/api/v1"
+  fi
+fi
+
+say() {
+  printf '%s: %s\n' "$SLUG" "$*"
+}
+
+print_request() {
+  printf 'DRY-RUN %s %s\n' "$1" "$2"
+  [ -n "${3-}" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$3" | jq . | sed 's/^/    /'
+  else
+    printf '    %s\n' "$3"
+  fi
+}
+
+# One request a real run sends. In --dry-run it is printed, never sent.
+request() {
+  local method=$1 url=$2 body=${3-}
+  local -a args=(-sS -H 'Accept: application/json')
+  if [ -n "$TOKEN" ]; then
+    args+=(-H "Authorization: $AUTH_SCHEME $TOKEN")
+  fi
+  if [ -n "$body" ]; then
+    args+=(-H 'Content-Type: application/json' --data-binary "$body")
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    print_request "$method" "$url" "$body"
+    return 0
+  fi
+
+  local response status
+  if ! response=$(curl "${args[@]}" -w '\n%{http_code}' "$url"); then
+    die "$method $url: request failed"
+  fi
+  status=${response##*$'\n'}
+  response=${response%$'\n'*}
+  case $status in
+  2*) ;;
+  *) die "$method $url: HTTP $status: $response" ;;
+  esac
+}
+
+# An authenticated read, used to decide update-in-place versus create.
+fetch() {
+  local -a args=(-sS -H 'Accept: application/json')
+  if [ -n "$TOKEN" ]; then
+    args+=(-H "Authorization: $AUTH_SCHEME $TOKEN")
+  fi
+  local response status
+  if ! response=$(curl "${args[@]}" -w '\n%{http_code}' "$1"); then
+    die "GET $1: request failed"
+  fi
+  status=${response##*$'\n'}
+  response=${response%$'\n'*}
+  case $status in
+  2*) printf '%s\n' "$response" ;;
+  *) die "GET $1: HTTP $status: $response" ;;
+  esac
+}
+
+# A credential-free read for --dry-run. Fails quietly: the output then says so.
+probe() {
+  curl -fsS -H 'Accept: application/json' "$1" 2>/dev/null || true
+}
+
+http_status() {
+  local -a args=(-sS -o /dev/null -w '%{http_code}' -H 'Accept: application/json')
+  if [ -n "$TOKEN" ]; then
+    args+=(-H "Authorization: $AUTH_SCHEME $TOKEN")
+  fi
+  curl "${args[@]}" "$1" || printf '000'
+}
+
+# The field as text, or null when the field is absent or the JSON unreadable.
+# Not `// empty`: jq's // also swallows a legitimate false.
+json_field() {
+  jq -r "$1" <<<"$2" 2>/dev/null || printf 'null\n'
+}
+
+# github.com: squash-only settings, then a ruleset that requires a review and
+# blocks force-push and deletion on the default branch.
+protect_github() {
+  local token repo_json private existing verb
+  token=$(gh auth token --hostname github.com 2>/dev/null) ||
+    die "github.com: no gh token; run 'gh auth login' first"
+  TOKEN=$token
+  AUTH_SCHEME=Bearer
+
+  repo_json=$(fetch "$GITHUB_API/repos/$OWNER/$REPO")
+
+  request PATCH "$GITHUB_API/repos/$OWNER/$REPO" "$GITHUB_SETTINGS"
+  say "settings: squash-only merges, PR title and commit messages in the squash commit, merged branches deleted"
+
+  private=$(json_field '.private' "$repo_json")
+  if [ "$private" = true ]; then
+    say "warning: private repository: GitHub Free applies no rulesets or branch protection to private repos; only the merge settings were applied"
+    return 0
+  fi
+
+  existing=$(fetch "$GITHUB_API/repos/$OWNER/$REPO/rulesets?per_page=100" |
+    jq -r --arg name "$RULESET_NAME" '[.[] | select(.name == $name) | .id] | first // empty')
+  verb=created
+  if [ -n "$existing" ]; then
+    request PUT "$GITHUB_API/repos/$OWNER/$REPO/rulesets/$existing" "$GITHUB_RULESET"
+    verb=updated
+  else
+    request POST "$GITHUB_API/repos/$OWNER/$REPO/rulesets" "$GITHUB_RULESET"
+  fi
+  say "ruleset $RULESET_NAME: $verb: 1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion"
+}
+
+forgejo_stored_token() {
+  local file=${XDG_DATA_HOME:-$HOME/.local/share}/forgejo-cli/keys.json
+  [ -r "$file" ] || return 1
+  jq -er --arg host "$FORGEJO_HOST" '.hosts[$host].token' "$file" 2>/dev/null
+}
+
+# The Forgejo host: the agent gets write access, the repo only offers squash
+# merges, and the default branch takes no direct pushes.
+protect_forgejo() {
+  local token repo_json branch encoded http body verb
+  if [ -n "${FORGEJO_TOKEN:-}" ]; then
+    token=$FORGEJO_TOKEN
+  else
+    token=$(forgejo_stored_token) ||
+      die "$FORGEJO_HOST: no saved fj token; run 'fj auth login' or set FORGEJO_TOKEN"
+  fi
+  TOKEN=$token
+  AUTH_SCHEME=token
+
+  repo_json=$(fetch "$FORGEJO_API/repos/$OWNER/$REPO")
+  branch=$(json_field '.default_branch' "$repo_json")
+
+  request PUT "$FORGEJO_API/repos/$OWNER/$REPO/collaborators/$FORGEJO_AGENT" '{"permission":"write"}'
+  say "collaborator $FORGEJO_AGENT: write access"
+
+  request PATCH "$FORGEJO_API/repos/$OWNER/$REPO" "$FORGEJO_REPO_EDIT"
+  say "settings: squash-only merges, squash as the merge style, merged branches deleted"
+
+  [ -n "$branch" ] && [ "$branch" != null ] || die "cannot read the default branch of $SLUG"
+  encoded=$(jq -rn --arg b "$branch" '$b | @uri')
+  http=$(http_status "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded")
+  verb=created
+  if [ "$http" = 200 ]; then
+    request PATCH "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded" "$FORGEJO_PROTECT"
+    verb=updated
+  else
+    body=$(jq -cn --argjson protect "$FORGEJO_PROTECT" --arg branch "$branch" \
+      '$protect + {branch_name: $branch}')
+    request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$body"
+  fi
+  say "branch protection $branch: $verb: 1 approval, stale approvals dismissed, rejected reviews block, no direct pushes"
+}
+
+# --dry-run resolves no credentials: public reads shape the output, everything
+# else is printed, and the report says where a live run would know better.
+dry_run_github() {
+  local repo_json private
+  repo_json=$(probe "$GITHUB_API/repos/$OWNER/$REPO")
+  private=$(json_field '.private' "$repo_json")
+  if [ "$private" = null ]; then
+    say "warning: cannot read the repository without credentials; assuming public"
+  fi
+
+  print_request PATCH "$GITHUB_API/repos/$OWNER/$REPO" "$GITHUB_SETTINGS"
+  say "settings: would set squash-only merges, PR title and commit messages in the squash commit, merged branches deleted"
+
+  if [ "$private" = true ]; then
+    say "warning: private repository: GitHub Free applies no rulesets or branch protection to private repos; only the merge settings apply"
+    return 0
+  fi
+
+  print_request GET "$GITHUB_API/repos/$OWNER/$REPO/rulesets?per_page=100"
+  print_request POST "$GITHUB_API/repos/$OWNER/$REPO/rulesets" "$GITHUB_RULESET"
+  say "ruleset $RULESET_NAME: would create, or update in place when it already exists: 1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion"
+}
+
+dry_run_forgejo() {
+  local repo_json branch encoded body
+  repo_json=$(probe "$FORGEJO_API/repos/$OWNER/$REPO")
+  branch=$(json_field '.default_branch' "$repo_json")
+  if [ "$branch" = null ]; then
+    branch=
+  fi
+  if [ -z "$branch" ] && [ "$TARGET_FROM_ORIGIN" = 1 ]; then
+    branch=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
+    branch=${branch#origin/}
+  fi
+  if [ -z "$branch" ]; then
+    branch=main
+    say "warning: cannot read the repository without credentials; assuming the default branch is main"
+  fi
+
+  print_request PUT "$FORGEJO_API/repos/$OWNER/$REPO/collaborators/$FORGEJO_AGENT" '{"permission":"write"}'
+  say "collaborator $FORGEJO_AGENT: would grant write access"
+
+  print_request PATCH "$FORGEJO_API/repos/$OWNER/$REPO" "$FORGEJO_REPO_EDIT"
+  say "settings: would allow squash merges only, squash as the merge style, and delete merged branches"
+
+  encoded=$(jq -rn --arg b "$branch" '$b | @uri')
+  body=$(jq -cn --argjson protect "$FORGEJO_PROTECT" --arg branch "$branch" \
+    '$protect + {branch_name: $branch}')
+  print_request GET "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded"
+  print_request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$body"
+  say "branch protection $branch: would create, or update in place when it already exists: 1 approval, stale approvals dismissed, rejected reviews block, no direct pushes"
+}
+
+while [ $# -gt 0 ]; do
+  case $1 in
+  --dry-run) DRY_RUN=1 ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  -*)
+    usage >&2
+    die "unknown option: $1"
+    ;;
+  *)
+    [ -z "$TARGET" ] || die "one target only"
+    TARGET=$1
+    ;;
+  esac
+  shift
+done
+
+if [ -z "$TARGET" ]; then
+  TARGET=$(git remote get-url origin 2>/dev/null) ||
+    die "no target given and no origin remote in $PWD"
+  TARGET_FROM_ORIGIN=1
+fi
+
+# Accepts https://host/owner/repo(.git), ssh://git@host/owner/repo.git,
+# git@host:owner/repo.git, and the bare owner/repo shorthand.
+path_part=
+case $TARGET in
+*://*)
+  rest=${TARGET#*://}
+  rest=${rest#*@}
+  HOST=${rest%%/*}
+  path_part=${rest#*/}
+  ;;
+*@*:*)
+  HOST=${TARGET#*@}
+  HOST=${HOST%%:*}
+  path_part=${TARGET#*:}
+  ;;
+*/*)
+  case ${TARGET#*/} in
+  */*) die "'$TARGET' is neither owner/repo nor a remote URL" ;;
+  esac
+  HOST=github.com
+  path_part=$TARGET
+  ;;
+*)
+  die "cannot parse '$TARGET'; give a remote URL or owner/repo"
+  ;;
+esac
+HOST=${HOST%%:*}
+path_part=${path_part#/}
+path_part=${path_part%/}
+path_part=${path_part%.git}
+OWNER=${path_part%/*}
+REPO=${path_part##*/}
+[ "$OWNER" != "$path_part" ] && [ -n "$OWNER" ] && [ -n "$REPO" ] ||
+  die "cannot parse owner/repo from '$TARGET'"
+case $OWNER in
+*/*) die "nested owner '$OWNER' is not supported; expected owner/repo" ;;
+esac
+SLUG=$OWNER/$REPO
+
+suffix=
+if [ "$DRY_RUN" = 1 ]; then
+  suffix=' (dry run)'
+fi
+printf 'repo-protect: %s on %s%s\n' "$SLUG" "$HOST" "$suffix"
+
+if [ "$HOST" = github.com ]; then
+  if [ "$DRY_RUN" = 1 ]; then dry_run_github; else protect_github; fi
+elif [ -n "$FORGEJO_HOST" ] &&
+  { [ "$HOST" = "$FORGEJO_HOST" ] || [ "$HOST" = "${FORGEJO_SSH_HOST:-$FORGEJO_HOST}" ]; }; then
+  [ -n "$FORGEJO_AGENT" ] || die "$config has no forgejo.user"
+  if [ "$DRY_RUN" = 1 ]; then dry_run_forgejo; else protect_forgejo; fi
+elif [ -n "$FORGEJO_HOST" ]; then
+  die "unsupported host '$HOST'; expected github.com, $FORGEJO_HOST or ${FORGEJO_SSH_HOST:-$FORGEJO_HOST}"
+else
+  die "unsupported host '$HOST'; expected github.com (no forgejo section in $config)"
+fi

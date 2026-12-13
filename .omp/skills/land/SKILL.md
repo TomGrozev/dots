@@ -1,6 +1,6 @@
 ---
 name: land
-description: "Ends the work on a finished change: checks, notes, end card, then one of four landings: review then commit, commit, a PR, or leave it. The entry for any commit, PR or push. Runs after any finished file change, and when the user asks to land work."
+description: "Ends the work on a finished change: checks, notes, end card, then one of two landings: a PR (default) or leave it. The entry for any commit, PR or push. Runs after any finished file change, and when the user asks to land work."
 ---
 
 # Land
@@ -31,7 +31,7 @@ Where notes go:
 - The 3 most important code notes also appear in the card as Look at.
 - A note with no code line goes in the card's Notes block.
 
-**Final report** after landing: the card, then `Committed <sha>`, `PR: <url>` or `Left uncommitted`.
+**Final report** after landing: the card, then `PR: <url>` or `Left uncommitted`.
 
 **Unattended run**: no user, so no chat card or question; the run takes the PR path and the card goes in the PR body.
 
@@ -43,15 +43,13 @@ Where notes go:
 
 **Show the card**. Print the card. About 15 lines, no paragraphs. The same card is the r3 summary and the PR body. **Done when** the card is printed.
 
-**Ask how to land**. One `ask`: the recommendation in plain words first, then only the options the situation allows, for example, for an afk typo, "I'd commit this: commit, review first, or PR?". The publish question follows AGENTS.md § Ask before you act. **Done when** one option is chosen.
+**Ask how to land**. One `ask`: the recommendation in plain words first, then only the options the situation allows, for example, for an afk change, "I'd open a PR: PR, or leave it?". The publish question follows AGENTS.md § Ask before you act: opening a PR pushes a branch, so it is publishing. **Done when** one option is chosen.
 
 Read the file for the chosen option and follow only it.
 
-- **review, tidy, then commit**: `REVIEW.md`. For hitl and afk behavioural or multi-file work. Hitl commits after the review.
-- **commit**: `COMMIT.md`. For an afk typo, config value or rename.
-- **PR**: `PR.md`. For an `implement-spec` hand-off, an unattended run, and an afk change with a note that spans several files.
+- **PR**: `PR.md`. The default landing for every change, hitl or afk. The agent commits on a branch as its own identity and opens the PR; the user reviews and squash-merges.
 - **leave it**: no file. The work stays uncommitted; report the card and `Left uncommitted`.
 
-Hitl, which includes no ticket, offers only review then commit and PR. Afk behavioural or multi-file work adds leave it and drops plain commit: recommend PR when the change has a note and spans several files, else review. An open PR made by someone else, or an unattended run, asks nothing and goes to `PR.md`, which carries the card and notes and surfaces the URL.
+Afk work also ends in a PR or leave it; the PR is the default. An open PR made by someone else, or an unattended run, asks nothing and goes to `PR.md`, which carries the card and notes and surfaces the URL.
 
 **After the landing**: when the repo is onboarded, not a fork, and not unattended, run `skill://retro` when the ticket just landed was its spec's last open ticket; skip it when the run had no friction. Suggest `skill://calibrate` when the last `Date` row of `docs/agents/calibration.md` is at least 30 days old and 3 specs have closed since.

@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+#
+# gh-agent-token: print a GitHub App installation token for one owner.
+#
+# The agent acts as a GitHub App, never as the human: the App's permissions
+# (Contents, Pull requests, Issues, Metadata) are the whole of what a leaked
+# token can reach, and it cannot merge a PR, so a human's approval on the PR
+# stays the only way code lands on the default branch.
+#
+# The token is printed on stdout and nothing else, so callers can capture it.
+# Usage: gh-agent-token [owner | owner/repo]   (owner defaults to github.owner)
+#
+# With a bare owner the token covers every repository the App is installed on,
+# which is what the gh shim needs (it has no repo context). With owner/repo the
+# token is narrowed to that one repository and its write permissions, so a git
+# push carries no reach beyond the repo it targets.
+#
+# Config lives in $OMP_AGENT_CONFIG_DIR, default ~/.config/omp-agent:
+#   config.json    {"github": {"appId": <int>, "slug": "<app-slug>",
+#                   "botUserId": <int>, "owner": "<account>"}, ...}
+#   github-app.pem the App's private key
+#
+# Tokens are cached in $XDG_RUNTIME_DIR/omp-github-agent (or a private mktemp
+# directory under $TMPDIR when XDG_RUNTIME_DIR is unset) until ~5 minutes before
+# they expire, because a session runs git and gh many times against one App.
+
+set -euo pipefail
+
+me=${0##*/}
+die() {
+  printf '%s: %s\n' "$me" "$*" >&2
+  exit 1
+}
+
+config_dir=${OMP_AGENT_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omp-agent}
+config=$config_dir/config.json
+key=$config_dir/github-app.pem
+
+# <owner> or <owner>/<repo>. The pair ends up in the cache file name, so both
+# halves are restricted to characters that cannot leave the cache directory.
+owner=${1:-}
+repo=""
+case "$owner" in
+*/*)
+  repo=${owner#*/}
+  owner=${owner%%/*}
+  ;;
+esac
+
+[ -r "$config" ] ||
+  die "no agent config at $config (expected a github section with appId, slug and botUserId)"
+[ -r "$key" ] ||
+  die "no GitHub App private key at $key"
+
+for tool in openssl curl jq date; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool is required but was not found on PATH"
+done
+
+app_id=$(jq -r '.github.appId // empty' "$config" 2>/dev/null) ||
+  die "cannot parse $config as JSON"
+[ -n "$app_id" ] || die "$config has no github.appId"
+
+# The config names the account the App is installed on, so the gh shim (which
+# has no repository context) can call this with no argument.
+if [ -z "$owner" ]; then
+  owner=$(jq -r '.github.owner // empty' "$config" 2>/dev/null) ||
+    die "cannot parse $config as JSON"
+  [ -n "$owner" ] || die "$config has no github.owner; name an owner or owner/repo"
+fi
+case "$owner" in
+*[!A-Za-z0-9._-]*) die "refusing owner name '$owner'" ;;
+esac
+if [ -n "$repo" ]; then
+  case "$repo" in
+  *[!A-Za-z0-9._-]*) die "refusing repository name '$repo'" ;;
+  esac
+fi
+
+api=${GITHUB_API_URL:-https://api.github.com}
+# A token cache belongs in a directory only this user can read. A shared /tmp
+# would let another local user pre-create the path, and a symlink placed there
+# is how they would steer the write onto the human's files.
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+  cache_dir=$XDG_RUNTIME_DIR/omp-github-agent
+  mkdir -p -- "$cache_dir" || die "cannot create $cache_dir"
+else
+  cache_dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-github-agent.XXXXXX") ||
+    die "cannot create a private token cache directory"
+fi
+chmod 700 -- "$cache_dir" || die "cannot restrict $cache_dir to this user"
+cache=$cache_dir/gh-agent-token-$(id -u)-$app_id-$owner${repo:+-$repo}
+now=$(date +%s)
+
+token=""
+expires=""
+# Read a cache entry only when it is a regular file: a symlink here could
+# point at a file the agent may not read.
+if [ -r "$cache" ] && [ ! -L "$cache" ]; then
+  { read -r token; read -r expires; } <"$cache" || true
+  case "$expires" in
+  '' | *[!0-9]*) expires=0 ;;
+  esac
+  if [ -n "$token" ] && [ "$expires" -gt $((now + 300)) ]; then
+    printf '%s\n' "$token"
+    exit 0
+  fi
+fi
+
+# base64url without padding, the encoding a JWT needs.
+b64url() {
+  openssl base64 -A | tr '+/' '-_' | tr -d '='
+}
+
+# A JWT the App authenticates with: RS256, issued now, valid 10 minutes, with
+# iat backdated a minute to tolerate clock skew between host and GitHub.
+jwt_header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+jwt_payload=$(printf '{"iat":%s,"exp":%s,"iss":"%s"}' \
+  "$((now - 60))" "$((now + 540))" "$app_id" | b64url)
+jwt_sig=$(printf '%s.%s' "$jwt_header" "$jwt_payload" |
+  openssl dgst -sha256 -sign "$key" | b64url) ||
+  die "cannot sign a JWT with $key"
+jwt=$jwt_header.$jwt_payload.$jwt_sig
+
+gh_api() { # METHOD PATH [JSON-BODY]
+  local args=(-fsS --connect-timeout 10 --max-time 30 -X "$1"
+    -H "Authorization: Bearer $jwt"
+    -H 'Accept: application/vnd.github+json'
+    -H 'X-GitHub-Api-Version: 2022-11-28')
+  [ -z "${3:-}" ] || args+=(--data-binary "$3")
+  curl "${args[@]}" "$api$2"
+}
+
+installations=$(gh_api GET '/app/installations?per_page=100') ||
+  die "cannot list the App's installations"
+installation_id=$(printf '%s' "$installations" |
+  jq -r --arg owner "$owner" '[.[] | select(.account.login == $owner)] | first | .id // empty') ||
+  die "cannot read the installation list"
+[ -n "$installation_id" ] ||
+  die "the App is not installed on $owner"
+
+# A bare owner mints an installation-wide token; naming a repository narrows
+# the token to it and its three write permissions, so a push to one repo cannot
+# touch another.
+token_body=""
+subject=$owner
+if [ -n "$repo" ]; then
+  subject=$owner/$repo
+  token_body=$(printf \
+    '{"repositories":["%s"],"permissions":{"contents":"write","pull_requests":"write","issues":"write"}}' \
+    "$repo")
+fi
+created=$(gh_api POST "/app/installations/$installation_id/access_tokens" "$token_body") ||
+  die "cannot mint an installation token for $subject (installation $installation_id)"
+token=$(printf '%s' "$created" | jq -r '.token // empty') ||
+  die "cannot read the minted token"
+[ -n "$token" ] || die "GitHub returned no token for $subject"
+
+expires_at=$(printf '%s' "$created" | jq -r '.expires_at // empty')
+expires=$(date -d "$expires_at" +%s 2>/dev/null) || expires=$((now + 3300))
+
+# Cache inside the private directory, readable only by this user. A failed
+# write only costs another token next time.
+umask 077
+cached=$cache.$$
+printf '%s\n%s\n' "$token" "$expires" >"$cached" 2>/dev/null &&
+  mv -f "$cached" "$cache" 2>/dev/null ||
+  rm -f "$cached" 2>/dev/null || true
+
+printf '%s\n' "$token"

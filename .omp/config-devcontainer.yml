@@ -148,6 +148,36 @@ bash:
       approval: deny
     - match: ":(){*"
       approval: deny
+    # --- No merges, no default-branch pushes: that is the human's sign-off ---
+    # An agent commits as its own identity on a branch and opens a PR; the human
+    # squash-merges it in the web UI, and that merge is the approval. Restated here
+    # because bash.patterns replaces wholesale, so the base config's copy never
+    # applies in this layer, and the blanket allow below would otherwise run them.
+    # Glob limits carried over: a bare `git push` whose upstream is main/master,
+    # and `--all`/`--mirror`, name no destination; the `git -*` entries cover
+    # `git -C repo push`.
+    - match: "*git push*origin main*"
+      approval: deny
+    - match: "*git push*origin master*"
+      approval: deny
+    - match: "*git push*:main*"
+      approval: deny
+    - match: "*git push*:master*"
+      approval: deny
+    - match: "*git -*push*origin main*"
+      approval: deny
+    - match: "*git -*push*origin master*"
+      approval: deny
+    - match: "*git -*push*:main*"
+      approval: deny
+    - match: "*git -*push*:master*"
+      approval: deny
+    - match: "*gh pr merge*"
+      approval: deny
+    - match: "*fj pr merge*"
+      approval: deny
+    - match: "*gh api*/merge*"
+      approval: deny
     # --- Fallback: everything else in the box just runs ---
     - match: "*"
       approval: allow

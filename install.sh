@@ -36,9 +36,8 @@ UNAME_ARCH="$(uname -m)"
 # overlay) and links .omp/APPEND_SYSTEM-agent-pod.md as the append-to-system-
 # prompt file omp auto-discovers. The pod's git identity, signing key, GitHub
 # token and co-author trailer are baked from the read-only
-# ~/.config/git-bot-identity/ secret instead of the commit-as-me extension,
-# which stays off in pods. Unset, or any value other than "true", keeps
-# the full install below unchanged.
+# ~/.config/git-bot-identity/ secret rather than the human's key and remote.
+# Unset, or any value other than "true", keeps the full install below unchanged.
 AGENT_POD="${AGENT_POD:-false}"
 
 mkdir -p "$OMP_AGENT_DIR" "$LOCAL_BIN"
@@ -80,12 +79,13 @@ pod_json_value() {
   ' "$1" "$2" 2>/dev/null || true
 }
 
-# Pods run no commit-as-me extension, so bake plain git config from the
-# read-only files a secret mounts at ~/.config/git-bot-identity/: config.json
-# (token, name, email, optional humanName/humanNoreply) and signing-key.asc (an
-# armored passphrase-less secret key). Nothing secret is copied into a config
-# file: the credential helper reads the token at call time, and the key is
-# imported into the pod's own keyring. GitHub only.
+# Pods sign with the agent account's own key, not the human's, so bake plain
+# git config from the read-only files a secret mounts at
+# ~/.config/git-bot-identity/: config.json (token, name, email, optional
+# humanName/humanNoreply) and signing-key.asc (an armored passphrase-less
+# secret key). Nothing secret is copied into a config file: the credential
+# helper reads the token at call time, and the key is imported into the pod's
+# own keyring. GitHub only.
 bake_agent_pod_git() {
   local creds_dir="$HOME/.config/git-bot-identity"
   local config_file="$creds_dir/config.json"
@@ -496,7 +496,7 @@ fi
 # the pod must not take this repo's git identity. `.gitconfig` carries the
 # human's user.name/user.email and `commit.gpgsign = true` against a signing key
 # that exists only on the laptop; the pod bakes its own git config instead (see
-# the block above), and the commit-as-me extension stays off in pods.
+# the block above).
 if [ "$AGENT_POD" != "true" ]; then
   echo ""
   echo "Creating symlinks..."
@@ -546,6 +546,12 @@ if [ "$AGENT_POD" != "true" ]; then
   # has no user session to schedule the check.
   if [ "${DEVCONTAINER:-}" != "true" ]; then
     link_entry "$DOTFILES_DIR/bin/dots-update" "$LOCAL_BIN/dots-update" "~/.local/bin/dots-update"
+    # repo-protect sets a repo's merge rules; the human runs it with his own
+    # forge credentials, so it belongs on the host like dots-update.
+    link_entry "$DOTFILES_DIR/bin/repo-protect" "$LOCAL_BIN/repo-protect" "~/.local/bin/repo-protect"
+    # forge is the agents' PR command; it reads ~/.config/omp-agent, which only
+    # a host has.
+    link_entry "$DOTFILES_DIR/bin/forge" "$LOCAL_BIN/forge" "~/.local/bin/forge"
   fi
 
   # Polar desktop scripts. The glob picks up new scripts without touching this
