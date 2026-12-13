@@ -434,6 +434,18 @@ if [ -d "$home_dir/.local" ]; then
   done
 fi
 
+# git pushes to git.theg.house as the agent account: its own SSH key, since the
+# human's SSH agent is unset below. ~/.ssh is masked, so the host key comes from
+# a known_hosts file beside the key; strict checking refuses any other host key.
+forgejo_agent=$home_dir/.config/forgejo-agent
+if [ -f "$forgejo_agent/ssh-key" ] && [ -f "$forgejo_agent/known_hosts" ]; then
+  bwrap_args+=(
+    --ro-bind "$forgejo_agent/ssh-key" /run/omp-sandbox-forgejo/ssh-key
+    --ro-bind "$forgejo_agent/known_hosts" /run/omp-sandbox-forgejo/known_hosts
+    --setenv GIT_SSH_COMMAND "ssh -i /run/omp-sandbox-forgejo/ssh-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/run/omp-sandbox-forgejo/known_hosts -o StrictHostKeyChecking=yes"
+  )
+fi
+
 # oh-my-zsh, with its powerlevel10k theme and the plugins under custom/, is the
 # framework .zshrc sources. Read-only: plugin updates belong to the host.
 add_ro "$home_dir/.oh-my-zsh"
