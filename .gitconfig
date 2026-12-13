@@ -61,6 +61,12 @@
     discard = checkout --
     uncomit = reset --mised HEAD~
 
+    # Take the agent's commits as your own, signed: rebase the commits since
+    # <base> (default: this branch's upstream) and re-author each one. Nothing
+    # is pushed. The default is resolved in the shell because a brace inside
+    # ${1:-@{upstream}} would end the expansion early.
+    adopt = "!f() { b=$1; [ -n \"$b\" ] || b=$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}'); git rebase --exec 'git commit --amend --no-edit --reset-author -S' \"$b\"; }; f"
+
     l = log --graph --decorate --oneline --all
 
 [gpg]

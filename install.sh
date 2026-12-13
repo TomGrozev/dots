@@ -34,8 +34,10 @@ UNAME_ARCH="$(uname -m)"
 # specific arrives from this clone: this mode bakes .omp/config-agent-pod.yml
 # into config.yml (same mechanism as the devcontainer bake below, different
 # overlay) and links .omp/APPEND_SYSTEM-agent-pod.md as the append-to-system-
-# prompt file omp auto-discovers. Unset, or any value other than "true", keeps
-# the full install below unchanged.
+# prompt file omp auto-discovers. The pod's git identity, signing key, GitHub
+# token and co-author trailer are baked from the read-only ~/.config/omp-agent/
+# secret (the host's layout) rather than the human's key and remote.
+# Unset, or any value other than "true", keeps the full install below unchanged.
 AGENT_POD="${AGENT_POD:-false}"
 
 mkdir -p "$OMP_AGENT_DIR" "$LOCAL_BIN"
@@ -64,6 +66,180 @@ link_entry() {
   fi
   ln -sfn "$source" "$target"
   echo "  Linked $label"
+}
+
+# Print one string field of a JSON file by dotted path, e.g. github.user (empty
+# when absent). node is the one interpreter the pod image is guaranteed to
+# carry; python3 and jq are not.
+pod_json_value() {
+  node -e '
+    const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    const v = process.argv[2].split(".").reduce((o, k) => (o == null ? o : o[k]), c);
+    process.stdout.write(typeof v === "string" ? v : "");
+  ' "$1" "$2" 2>/dev/null || true
+}
+
+# Pods sign with the agent account's own key, not the human's, so bake plain
+# git config from the read-only files a secret mounts at ~/.config/omp-agent/,
+# the same layout as a host: config.json (github.*, forgejo.*, human.*), a
+# credential and an armored passphrase-less secret key per forge (github/token,
+# github/signing-key.asc, forgejo/ssh-key, forgejo/known_hosts,
+# forgejo/fj/forgejo-cli/keys.json, forgejo/signing-key.asc; a host keeps two
+# gnupg dirs instead). Nothing secret is copied into a config file: the GitHub
+# credential helper reads the token at call time, and each key is imported into
+# the pod's own keyring.
+#
+# Both forges' repositories get the account that owns them, so the Forgejo
+# identity lives in an include file that only matches Forgejo remotes.
+bake_agent_pod_git() {
+  local creds_dir="$HOME/.config/omp-agent"
+  local config_file="$creds_dir/config.json"
+  local token_file="$creds_dir/github/token"
+  local wiring_dir="$HOME/.config/agent-git"
+  local gnupg_home="${GNUPGHOME:-$HOME/.gnupg}"
+  local name email github_fpr forgejo_fpr fj_host fj_ssh_host fj_user fj_email
+  local human_name human_email fj_data ssh_config
+
+  if ! command -v node >/dev/null 2>&1; then
+    echo "  WARNING: node not found; cannot read $config_file"
+    return 0
+  fi
+  if [ ! -r "$config_file" ]; then
+    echo "  WARNING: $config_file is missing or unreadable; skipping the git identity"
+    return 0
+  fi
+
+  name=$(pod_json_value "$config_file" github.user)
+  email=$(pod_json_value "$config_file" github.email)
+  if [ -n "$name" ] && [ -n "$email" ]; then
+    git config --global user.name "$name"
+    git config --global user.email "$email"
+    echo "  Git identity: $name <$email>"
+  else
+    echo "  WARNING: $config_file has no github.user/github.email; user.name and user.email stay unset"
+  fi
+
+  mkdir -p "$gnupg_home"
+  chmod 700 "$gnupg_home"
+
+  # Import one forge's armored key and print the fingerprint it holds. Both
+  # keys land in this one keyring, so each forge's git section has to name its
+  # own key: listing secret keys would hand it whichever key sorts first.
+  pod_import_key() {
+    local file=$1 fpr
+    [ -r "$file" ] || return 1
+    fpr=$(gpg --homedir "$gnupg_home" --batch --with-colons \
+      --import-options show-only --import "$file" 2>/dev/null |
+      awk -F: '$1 == "fpr" { print $10; exit }')
+    [ -n "$fpr" ] || return 1
+    gpg --homedir "$gnupg_home" --batch --quiet --import "$file" 2>/dev/null || return 1
+    printf '%s\n' "$fpr"
+  }
+
+  github_fpr=$(pod_import_key "$creds_dir/github/signing-key.asc") || {
+    github_fpr=""
+    echo "  WARNING: no secret key in $creds_dir/github/signing-key.asc; commits stay unsigned"
+  }
+
+  mkdir -p "$wiring_dir"
+
+  if [ -s "$token_file" ]; then
+    if command -v gh >/dev/null 2>&1; then
+      # gh stores the token in ~/.config/gh/hosts.yml, where the agent's own gh
+      # calls (omp's bash tool) find it without an env var. gh refuses to log in
+      # while GH_TOKEN or GITHUB_TOKEN is set (Kelos injects GITHUB_TOKEN from
+      # the Workspace secret), so log in without them; at run time an injected
+      # token still wins over hosts.yml.
+      if head -n1 "$token_file" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --hostname github.com --with-token >/dev/null 2>&1; then
+        echo "  gh: authenticated for GitHub"
+      else
+        echo "  WARNING: gh auth login failed; gh commands stay unauthenticated"
+      fi
+      if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
+        echo "  NOTE: GH_TOKEN/GITHUB_TOKEN is set; gh uses it ahead of $token_file"
+      fi
+    else
+      echo "  WARNING: gh not found; skipping gh authentication"
+    fi
+  fi
+
+  # Forgejo's agent account, plus the global hooks. bin/agent-git-wiring writes
+  # all of it, the same files a sandbox gets: the Forgejo identity in an include
+  # file matched per remote URL, the ssh config, the pre-push guard and the
+  # co-author trailer.
+  fj_host=$(pod_json_value "$config_file" forgejo.host)
+  fj_ssh_host=$(pod_json_value "$config_file" forgejo.sshHost)
+  fj_user=$(pod_json_value "$config_file" forgejo.user)
+  fj_email=$(pod_json_value "$config_file" forgejo.email)
+  human_name=$(pod_json_value "$config_file" human.name)
+  human_email=$(pod_json_value "$config_file" human.email)
+
+  wiring_args=(
+    --creds "$creds_dir"
+    --out "$wiring_dir"
+    --github-name "$name"
+    --github-email "$email"
+  )
+  [ -n "$github_fpr" ] && wiring_args+=(--github-key "$github_fpr")
+  if [ -n "$human_name" ] && [ -n "$human_email" ]; then
+    wiring_args+=(--human-name "$human_name" --human-email "$human_email")
+  else
+    echo "  No human.name/human.email in $config_file; commits carry no co-author trailer"
+  fi
+  if [ -n "$fj_host" ] && [ -n "$fj_user" ]; then
+    wiring_args+=(--forgejo-host "$fj_host" --forgejo-user "$fj_user")
+    [ -n "$fj_ssh_host" ] && wiring_args+=(--forgejo-ssh-host "$fj_ssh_host")
+    [ -n "$fj_email" ] && wiring_args+=(--forgejo-email "$fj_email")
+    forgejo_fpr=$(pod_import_key "$creds_dir/forgejo/signing-key.asc") || forgejo_fpr=""
+    if [ -n "$forgejo_fpr" ]; then
+      wiring_args+=(--forgejo-key "$forgejo_fpr")
+    else
+      echo "  WARNING: no secret key in $creds_dir/forgejo/signing-key.asc; Forgejo commits stay unsigned"
+    fi
+    # ssh skips a private key that the pod's user owns when others can read it,
+    # and the Secret mount's owner and mode depend on the pod's securityContext,
+    # so keep a private copy at a path ssh always accepts.
+    if [ -r "$creds_dir/forgejo/ssh-key" ]; then
+      mkdir -p "$HOME/.ssh"
+      chmod 700 "$HOME/.ssh"
+      install -m 600 "$creds_dir/forgejo/ssh-key" "$wiring_dir/forgejo-ssh-key"
+      wiring_args+=(--forgejo-ssh-key "$wiring_dir/forgejo-ssh-key")
+    fi
+  fi
+
+  "$DOTFILES_DIR/bin/agent-git-wiring" "${wiring_args[@]}"
+  # The global config is the entry point git reads; it pulls in the generated
+  # file, which carries the identity, the credential helper and hooksPath.
+  git config --global --replace-all include.path "$wiring_dir/gitconfig"
+  if [ -n "$github_fpr" ]; then
+    echo "  Commit signing (GitHub): $github_fpr"
+  fi
+  if [ -n "$fj_host" ] && [ -n "$fj_user" ] && [ -n "$forgejo_fpr" ]; then
+    echo "  Commit signing (Forgejo): $forgejo_fpr"
+  fi
+
+  # fj reads its keys file only from XDG_DATA_HOME/forgejo-cli, so link the
+  # mounted one there rather than copying a token into a writable path.
+  if [ -r "$creds_dir/forgejo/fj/forgejo-cli/keys.json" ]; then
+    fj_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    mkdir -p "$fj_data/forgejo-cli"
+    ln -sfn "$creds_dir/forgejo/fj/forgejo-cli/keys.json" "$fj_data/forgejo-cli/keys.json"
+    echo "  fj: logged in as $fj_user on $fj_host"
+  fi
+
+  # ssh applies the first value it sees, so the include goes first.
+  if [ -f "$wiring_dir/ssh-config" ]; then
+    ssh_config="$HOME/.ssh/config"
+    if ! grep -qsF "Include $wiring_dir/ssh-config" "$ssh_config"; then
+      {
+        printf 'Include %s\n\n' "$wiring_dir/ssh-config"
+        cat "$ssh_config" 2>/dev/null || true
+      } >"$ssh_config.new"
+      mv "$ssh_config.new" "$ssh_config"
+      chmod 600 "$ssh_config"
+    fi
+    echo "  Forgejo ssh: $fj_host with the agent key"
+  fi
 }
 
 # --- sudo, asked once ---
@@ -348,13 +524,22 @@ done
 rmdir "$HOME/.pi/agent" "$HOME/.pi" 2>/dev/null || true
 rmdir "$HOME/.omp/plugins/node_modules/@mikefreno" 2>/dev/null || true
 
+# --- Bake the agent pod git identity ---
+# Runs before the (skipped) dotfile wiring below and only for a pod: the pod's
+# identity, signing key, token and co-author trailer come from the mounted
+# secret, never from this repo's .gitconfig.
+if [ "$AGENT_POD" = "true" ]; then
+  echo ""
+  echo "Baking the agent pod git identity..."
+  bake_agent_pod_git
+fi
+
 # --- Symlink dotfiles ---
 # Skipped in AGENT_POD mode: the pod's image owns the shell/dotfile wiring, and
 # the pod must not take this repo's git identity. `.gitconfig` carries the
 # human's user.name/user.email and `commit.gpgsign = true` against a signing key
-# that exists only on the laptop. The pod's identity, signing key and token come
-# from the git-bot-identity extension instead, which composes them per call and
-# shadows the global config (GIT_CONFIG_GLOBAL → its own deny-gitconfig).
+# that exists only on the laptop; the pod bakes its own git config instead (see
+# the block above).
 if [ "$AGENT_POD" != "true" ]; then
   echo ""
   echo "Creating symlinks..."
@@ -404,6 +589,9 @@ if [ "$AGENT_POD" != "true" ]; then
   # has no user session to schedule the check.
   if [ "${DEVCONTAINER:-}" != "true" ]; then
     link_entry "$DOTFILES_DIR/bin/dots-update" "$LOCAL_BIN/dots-update" "~/.local/bin/dots-update"
+    # repo-protect sets a repo's merge rules; the human runs it with his own
+    # forge credentials, so it belongs on the host like dots-update.
+    link_entry "$DOTFILES_DIR/bin/repo-protect" "$LOCAL_BIN/repo-protect" "~/.local/bin/repo-protect"
   fi
 
   # Polar desktop scripts. The glob picks up new scripts without touching this
@@ -1034,6 +1222,27 @@ else
   if [ -L "$LOCAL_BIN/omp" ] && [ "$(readlink -f "$LOCAL_BIN/omp" 2>/dev/null)" = "$DOTFILES_DIR/bin/omp-sandbox" ]; then
     rm -f "$LOCAL_BIN/omp"
     echo "  Removed ~/.local/bin/omp (sandbox wrapper is plain-host only)"
+  fi
+fi
+
+# --- Agent forge identities (plain Linux hosts only) ---
+# The sandbox reads the agents' GitHub and Forgejo credentials from
+# ~/.config/omp-agent. Only a person can create the accounts and tokens, so the
+# wizard runs only when a terminal is attached; the scheduled update check runs
+# install.sh without one and only prints the hint.
+if [ "$UNAME_OS" = "linux" ] && [ "$AGENT_POD" != "true" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
+  agent_config_dir="${OMP_AGENT_CONFIG_DIR:-$HOME/.config/omp-agent}"
+  if [ ! -f "$agent_config_dir/config.json" ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
+      printf '  Agent forge identities are not set up. Run the setup wizard now? [y/N] '
+      read -r reply
+      case "$reply" in
+      [yY]*) "$DOTFILES_DIR/bin/agent-forge-setup" || echo "  WARNING: agent-forge-setup did not finish; rerun it any time" ;;
+      *) echo "  Skipped: run $DOTFILES_DIR/bin/agent-forge-setup to give agents their own forge accounts" ;;
+      esac
+    else
+      echo "  Agent forge identities are not set up: run $DOTFILES_DIR/bin/agent-forge-setup"
+    fi
   fi
 fi
 

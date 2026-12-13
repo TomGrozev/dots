@@ -45,10 +45,10 @@ flowchart TD
   W --> A["after build gate<br/>See it run: a thread on the same diff"]:::wait
   A --> R["self-review per ticket<br/>checks once per spec"]:::auto
   R --> L["land<br/>checks, end card, notes"]:::auto
-  L -->|"implement"| LQ["landing question<br/>review + tidy, commit for a typo, or PR"]:::you
-  L -->|"implement-spec: one publish ask, then PR"| P["PR<br/>one commit per ticket by its mode; on hitl I review before merge"]:::you
+  L -->|"implement"| LQ["landing question<br/>PR, or leave it"]:::you
+  L -->|"implement-spec: one publish ask, then PR"| P["PR<br/>agent commits on a branch as its own identity; I review and squash-merge"]:::you
   LQ -->|"PR"| P
-  P --> M["merge<br/>required CI check green"]:::you
+  P --> M["squash merge<br/>I merge in the web UI, required CI check green"]:::you
   M --> T["retro and calibrate<br/>land suggests them after a spec's last ticket"]:::auto
   classDef you fill:#1d4ed8,stroke:#1d4ed8,color:#fff
   classDef auto fill:#e5e7eb,stroke:#6b7280,stroke-dasharray:4 3,color:#111827
@@ -62,8 +62,8 @@ flowchart TD
   <tr><td>Label</td><td><code>ready-for-human</code>, which says a human acts next</td><td><code>ready-for-agent</code></td></tr>
   <tr><td>Review gates</td><td>One per row</td><td>None</td></tr>
   <tr><td>Runs in</td><td><code>implement</code>, <code>implement-spec</code></td><td><code>implement</code>, <code>implement-spec</code>, an unattended run</td></tr>
-  <tr><td>Review at landing</td><td>Required before merge: the final diff as a new version of the ticket's r3 artifact, then my tidy and commit; on a PR, my PR review is the hitl review</td><td>Unattended: a PR, and my PR review is the human read. In a session: the landing review is offered</td></tr>
-  <tr><td>Commit</td><td><code>commit_as_me</code> with a conventional message, as me</td><td>Conventional commit</td></tr>
+  <tr><td>Review at landing</td><td>Required before merge: my review and squash-merge of the PR in the web UI. An optional r3 pre-review can run before the PR opens</td><td>A PR; my PR review is the human read</td></tr>
+  <tr><td>Commit</td><td>A conventional commit by the agent on the branch, with the Co-authored-by trailer</td><td>A conventional commit by the agent on the branch, with the Co-authored-by trailer</td></tr>
 </table>
 <p>The mode rule lives in <code>.omp/skills/to-tickets/SKILL.md</code> § Mode and label: the <code>**Mode:**</code> line is the only source of the mode, and a mismatch with the gate table stops and asks. A stuck unattended run relabels its ticket <code>ready-for-human</code>. Ad-hoc work with no ticket counts as hitl.</p>
 
@@ -135,14 +135,12 @@ flowchart TD
   <tr><th>Step</th><th>What happens</th></tr>
   <tr><td>Check</td><td>Reuses the checks result that <code>implement</code> or <code>implement-spec</code> passes, when no file changed since it ran; otherwise runs them again. At merge, the repo's required CI check must pass</td></tr>
   <tr><td>Write the notes</td><td>A note about code sits on its line; other notes go in the end card's Notes block. 25 words at most; zero is normal</td></tr>
-  <tr><td>Show the card</td><td>Printed in chat; it also heads the landing review and the PR body. An unattended run puts it in the PR body only</td></tr>
+  <tr><td>Show the card</td><td>Printed in chat; it also heads the PR body. An unattended run puts it in the PR body only</td></tr>
   <tr><td>Ask how to land</td><td>One ask: my recommendation in plain words, then only the options the situation allows. The run then reads the file for the chosen option and follows only it</td></tr>
 </table>
 <table>
   <tr><th>Option</th><th>Reads</th><th>What happens</th></tr>
-  <tr><td>review, tidy, then commit</td><td><code>REVIEW.md</code>, then <code>COMMIT.md</code></td><td>The current diff is published to the ticket's artifact, and open threads move to it as <code>r3 guide</code> says. I annotate it and archive it, which ends the round, and the agent archives the page. A page sits beside the diff when the Pages rule calls for one, linked from the diff summary. Then the conventions are filed, I tidy and say "done", the agent reviews it as a pair, and the checks re-run when review or tidy changed code. On hitl the commit comes after this review</td></tr>
-  <tr><td>commit</td><td><code>COMMIT.md</code></td><td>A conventional commit, by <code>commit_as_me</code> on hitl. The ticket goes <code>done</code></td></tr>
-  <tr><td>PR</td><td><code>PR.md</code></td><td>A branch, the PR body carrying the card, notes and defaults, and <code>Closes #N</code>. The ticket goes <code>in-review (#n)</code>, and <code>done</code> only at merge. On an <code>implement-spec</code> hand-off: one publish ask, then this path, with fixes from the self-review and checks in one extra commit</td></tr>
+  <tr><td>PR</td><td><code>COMMIT.md</code> for the branch and commit rules, then <code>PR.md</code></td><td>A branch, agent commits as its own identity with the Co-authored-by trailer, and the PR body carrying the card, notes and defaults and <code>Closes #N</code>. I review and squash-merge in the web UI. The ticket goes <code>in-review (#n)</code>, and <code>done</code> only at merge. On an <code>implement-spec</code> hand-off: one publish ask, then this path, with fixes from the self-review and checks in one extra commit</td></tr>
   <tr><td>leave it</td><td>nothing more</td><td>The work stays uncommitted</td></tr>
 </table>
 <p>After the last open ticket of a spec lands, <code>land</code> suggests <code>retro</code> in that session, and <code>calibrate</code> when the last log row is at least 30 days old and 3 specs have closed since. It does this only when the repo is onboarded, not a fork, and not unattended. <code>onboard</code> offers the calibrate baseline.</p>
@@ -168,12 +166,10 @@ Notes:
       <tr><td>Unattended run</td><td>none</td><td>PR</td></tr>
       <tr><td><code>implement-spec</code> hand-off</td><td>one publish question, then the PR path</td><td>PR</td></tr>
       <tr><td>An open PR made by someone else</td><td>none; publish to it</td><td>n/a</td></tr>
-      <tr><td>hitl (any ticket hitl, or no ticket)</td><td>review, tidy, then commit; PR</td><td>review, tidy, then commit</td></tr>
-      <tr><td>afk, behavioural or multi-file, with a note that spans several files</td><td>review, tidy, then commit; PR; leave it</td><td>PR</td></tr>
-      <tr><td>afk, behavioural or multi-file, otherwise</td><td>review, tidy, then commit; PR; leave it</td><td>review, tidy, then commit</td></tr>
-      <tr><td>afk, typo, config value or rename</td><td>commit; review, tidy, then commit; PR; leave it</td><td>commit</td></tr>
+      <tr><td>hitl (any ticket hitl, or no ticket)</td><td>PR; leave it</td><td>PR</td></tr>
+      <tr><td>afk</td><td>PR; leave it</td><td>PR</td></tr>
     </table>
-    <p>On hitl the default is the landing review on the ticket's artifact, then my tidy, then a commit as me. On a PR, my PR review is the hitl review, and the PR waits for it before it merges. <code>commit</code> is not offered for behavioural or multi-file afk work, because it skips the review; when that change has a note and spans several files, recommend PR.</p>
+    <p>The default is the PR, hitl and afk alike. An optional r3 pre-review can run before the PR opens; my review of the PR and the squash-merge in the web UI are the sign-off. <code>leave it</code> keeps the work uncommitted.</p>
   </div>
 </div>
 

@@ -34,5 +34,5 @@ The orchestrator manages agent sessions, roles, and tool integrations.
 - **r3**: Review tool for human-agent handoffs. Installed via npm.
 - **Rex**: terminal server in the Coder workspaces, reached from Rex for Mac over `coder config-ssh`. Where `rex` is on PATH, `install.sh` runs `rex skill setup --agent pi` so omp gets Rex's skill (omp is a pi fork); Rex finds the agent's pane through `$REX_BLOCK`.
 - **Codebase Memory MCP**: Provides a knowledge graph of the repository. Installed as a binary.
-- **Git Bot Identity**: Specialized extension for managing AI bot identities. See the [Git Bot Identity README](../.omp/extensions/git-bot-identity/README.md).
+- **PR workflow**: Agents commit as their own identity on a branch and open a PR; the human approves and squash-merges it in the web UI. See [Agent forges](agent-forges.md).
 - **Diagrams**: use `skill://diagram-design` output (SVG) wherever the artifact renders SVG; mermaid only where it cannot. Rich pages follow the pages rule above.

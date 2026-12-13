@@ -148,6 +148,35 @@ bash:
       approval: deny
     - match: ":(){*"
       approval: deny
+    # --- No merges: that is the human's sign-off ---
+    # An agent commits as its own identity on a branch and opens a PR; the human
+    # squash-merges it in the web UI, and that merge is the approval.
+    - match: "*gh pr merge*"
+      approval: deny
+    - match: "*fj pr merge*"
+      approval: deny
+    - match: "*gh api*/merge*"
+      approval: deny
+    - match: "*gh pr review*--approve*"
+      approval: deny
+    # --- Git push: the pre-push hook guards the destination ---
+    # A pre-push hook in the global core.hooksPath refuses every pushed remote ref
+    # but refs/heads/agent/*, and repo-protect applies the same rule at the forge.
+    # A glob cannot say "any ref except agent/*", so no rule here tries: a push
+    # falls through to the blanket allow at the end, which is what an unattended
+    # run needs. These rules close the ways around the hook. `--no-verify` skips
+    # it (the glob has no `git` prefix, so `git -C repo push --no-verify` matches
+    # too); `git -c core.hooksPath=...` and `git config core.hooksPath ...` move
+    # it; GIT_CONFIG_GLOBAL drops the global file that sets it. The list is the
+    # common bypasses, not every one of them.
+    - match: "*push*--no-verify*"
+      approval: deny
+    - match: "*git *core.hooksPath*"
+      approval: deny
+    - match: "*git *core.hookspath*"
+      approval: deny
+    - match: "*GIT_CONFIG_GLOBAL*"
+      approval: deny
     # --- Fallback: everything else in the box just runs ---
     - match: "*"
       approval: allow

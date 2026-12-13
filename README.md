@@ -17,7 +17,7 @@ My personal dotfiles, mainly used to set up dev pods and AI-assisted coding.
 ### Editor & Git
 - **Neovim**: LazyVim-based configuration with custom development plugins (`.config/nvim/`).
 - **Git**: GPG signing, delta pager, and global ignores (`.gitconfig`, `.gitignore_global`).
-- **Git Bot Identity**: Separate git identity for agent-made commits (`.config/git-bot-identity/`).
+- **PR Workflow**: Agents commit as their own identity on a branch and open a PR; Tom squash-merges it in the web UI (GitHub or Forgejo), and that merge is the sign-off.
 
 ### Terminal & System
 - **Ghostty**: Modern terminal configuration (`.config/ghostty/`).

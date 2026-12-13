@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+
+# agent-git-wiring: the git and ssh wiring every agent environment shares.
+#
+# bin/omp-sandbox (a bubblewrap sandbox on a host) and the Kelos pod install
+# (install.sh with AGENT_POD=true) give the agent the same forge identities from
+# the same ~/.config/omp-agent layout, but their homes differ: the sandbox's is
+# a tmpfs with the credentials bound read-only at a fixed path, the pod's is
+# writable with a Secret mounted at the real one. So this script owns what they
+# have in common, and the caller owns the environment: where the files land
+# (--out), where git and ssh see them at run time (--visible), and the signing
+# keyring, whose fingerprints this script is handed.
+#
+# Writes into --out:
+#   gitconfig                 GitHub agent identity and signing key, the GitHub
+#                             credential helper, the Forgejo includeIf entries,
+#                             core.hooksPath
+#   gitconfig-forgejo         the Forgejo agent identity, included only for
+#                             Forgejo remotes
+#   git-credential-github     reads github/token at call time
+#   ssh-config                the agent key and pinned host key for the Forgejo
+#                             ssh host
+#   hooks/pre-push            refuses every ref outside refs/heads/agent/*, then
+#                             chains to the repository's own pre-push hook
+#   hooks/prepare-commit-msg  the human's co-author trailer, when a human is
+#                             named
+#
+# Signing keys stay the caller's job, because the key sources differ (a host
+# keeps gnupg dirs, a pod mounts one armored key per forge): the caller imports
+# or copies them into the keyring git will use and passes each forge's
+# fingerprint as --github-key / --forgejo-key. An empty fingerprint turns
+# signing off explicitly, so nothing falls back to the human's key.
+#
+# Nothing here ever names the human's identity or key, other than the co-author
+# trailer that credits them.
+
+set -u
+
+warn() { printf 'agent-git-wiring: %s\n' "$*" >&2; }
+
+usage() {
+  printf 'usage: %s --creds DIR --out DIR [--creds-source DIR] [--visible DIR]\n' "${0##*/}" >&2
+  printf '          [--github-name NAME --github-email EMAIL] [--github-key FPR]\n' >&2
+  printf '          [--gpg-program PATH] [--forgejo-host HOST] [--forgejo-ssh-host HOST]\n' >&2
+  printf '          [--forgejo-user USER] [--forgejo-email EMAIL] [--forgejo-key FPR]\n' >&2
+  printf '          [--forgejo-ssh-key PATH] [--human-name NAME --human-email EMAIL]\n' >&2
+}
+
+creds=""
+creds_source=""
+out=""
+visible=""
+github_name=""
+github_email=""
+github_key=""
+gpg_program=""
+forgejo_host=""
+forgejo_ssh_host=""
+forgejo_user=""
+forgejo_email=""
+forgejo_key=""
+forgejo_ssh_key=""
+human_name=""
+human_email=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --creds | --creds-source | --out | --visible | --github-name | --github-email | \
+    --github-key | --gpg-program | --forgejo-host | --forgejo-ssh-host | \
+    --forgejo-user | --forgejo-email | --forgejo-key | --forgejo-ssh-key | \
+    --human-name | --human-email)
+    if [ $# -lt 2 ]; then
+      warn "$1 needs a value"
+      usage
+      exit 2
+    fi
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    warn "unknown argument: $1"
+    usage
+    exit 2
+    ;;
+  esac
+  case "$1" in
+  --creds) creds=$2 ;;
+  --creds-source) creds_source=$2 ;;
+  --out) out=$2 ;;
+  --visible) visible=$2 ;;
+  --github-name) github_name=$2 ;;
+  --github-email) github_email=$2 ;;
+  --github-key) github_key=$2 ;;
+  --gpg-program) gpg_program=$2 ;;
+  --forgejo-host) forgejo_host=$2 ;;
+  --forgejo-ssh-host) forgejo_ssh_host=$2 ;;
+  --forgejo-user) forgejo_user=$2 ;;
+  --forgejo-email) forgejo_email=$2 ;;
+  --forgejo-key) forgejo_key=$2 ;;
+  --forgejo-ssh-key) forgejo_ssh_key=$2 ;;
+  --human-name) human_name=$2 ;;
+  --human-email) human_email=$2 ;;
+  esac
+  shift 2
+done
+
+if [ -z "$creds" ] || [ -z "$out" ]; then
+  warn "--creds and --out are required"
+  usage
+  exit 2
+fi
+# --creds is where git and ssh see the credentials at run time; --creds-source
+# is where this script can read them. They differ inside a sandbox, where the
+# directory is bound at another path, so a missing file is judged by the source.
+[ -n "$creds_source" ] || creds_source=$creds
+# --visible is where the generated files appear at run time; a sandbox binds the
+# host temp dir elsewhere, and every path written below must match.
+[ -n "$visible" ] || visible=$out
+[ -n "$forgejo_ssh_key" ] || forgejo_ssh_key=$creds/forgejo/ssh-key
+if [ -n "$forgejo_host" ] && [ -z "$forgejo_ssh_host" ]; then
+  forgejo_ssh_host=ssh.$forgejo_host
+fi
+
+mkdir -p "$out/hooks" || {
+  warn "cannot create $out"
+  exit 1
+}
+
+# One agent account's identity and signing key. With no key the signing key is
+# cleared rather than left alone: the file this ends up included next to is the
+# human's config, and a leftover value there would sign agent commits with the
+# human's key.
+agent_identity() {
+  local user=$1 email=$2 key=$3
+  printf '%s\n' '[user]' "	name = $user" "	email = $email"
+  if [ -n "$key" ]; then
+    printf '%s\n' "	signingkey = $key" '[commit]' '	gpgsign = true' '[tag]' '	gpgSign = true'
+  else
+    printf '%s\n' '	signingkey =' '[commit]' '	gpgsign = false' '[tag]' '	gpgSign = false'
+  fi
+}
+
+have_forgejo=0
+rm -f "$out/gitconfig-forgejo" "$out/ssh-config"
+if [ -n "$forgejo_host" ] && [ -n "$forgejo_user" ]; then
+  have_forgejo=1
+  [ -n "$forgejo_email" ] || forgejo_email="$forgejo_user@invalid"
+  # The five URL forms Forgejo hands out: a single glob cannot cover both
+  # https://host/path and the scp-like git@host:path, and ** only spans
+  # components as **/ or /**, so they are listed.
+  printf '%s\n' \
+    "# Generated by bin/agent-git-wiring: the Forgejo agent account." \
+    "# Included only for repositories whose remote is on $forgejo_host." >"$out/gitconfig-forgejo"
+  agent_identity "$forgejo_user" "$forgejo_email" "$forgejo_key" >>"$out/gitconfig-forgejo"
+
+  # ssh skips a private key that others can read when the caller owns it, so the
+  # caller hands in a path ssh accepts (a pod copies the mounted key to mode
+  # 600; a sandbox points at the read-only bind). Strict host key checking
+  # against the pinned known_hosts refuses any other host key.
+  if [ -r "$creds_source/forgejo/ssh-key" ] && [ -r "$creds_source/forgejo/known_hosts" ]; then
+    printf '%s\n' \
+      "# Generated by bin/agent-git-wiring: the agent key for $forgejo_ssh_host." \
+      "Host $forgejo_ssh_host" \
+      "  IdentityFile $forgejo_ssh_key" \
+      '  IdentitiesOnly yes' \
+      "  UserKnownHostsFile $creds/forgejo/known_hosts" \
+      '  StrictHostKeyChecking yes' >"$out/ssh-config"
+  else
+    warn "no agent ssh key or known_hosts in $creds_source/forgejo; Forgejo git over ssh stays unauthenticated"
+  fi
+fi
+
+# GitHub's static agent token: the helper reads it at call time, so no token is
+# ever copied into gitconfig or an environment file.
+cat >"$out/git-credential-github" <<EOF
+#!/bin/sh
+# Written by bin/agent-git-wiring: the GitHub agent account token, read at call
+# time.
+case \${1:-} in
+get)
+  [ -r "$creds/github/token" ] || exit 0
+  token=\$(cat "$creds/github/token") || exit 0
+  printf 'username=x-access-token\npassword=%s\n' "\$token"
+  ;;
+esac
+EOF
+chmod 700 "$out/git-credential-github"
+if [ ! -s "$creds_source/github/token" ]; then
+  warn "no GitHub token at $creds_source/github/token; git push and gh stay unauthenticated"
+fi
+
+{
+  printf '%s\n' '# Generated by bin/agent-git-wiring; edit ~/.config/omp-agent/config.json instead.'
+  if [ -n "$github_name" ] && [ -n "$github_email" ]; then
+    agent_identity "$github_name" "$github_email" "$github_key"
+  fi
+  # The agent has no GitHub SSH key, so a GitHub remote in ssh form uses the
+  # token over HTTPS instead.
+  printf '%s\n' \
+    '[url "https://github.com/"]' \
+    '	insteadOf = git@github.com:' \
+    '	insteadOf = ssh://git@github.com/' \
+    '[credential "https://github.com"]' \
+    '	helper =' \
+    "	helper = $visible/git-credential-github" \
+    '[core]' \
+    "	hooksPath = $visible/hooks"
+  if [ -n "$gpg_program" ]; then
+    printf '%s\n' '[gpg]' "	program = $gpg_program"
+  fi
+  if [ "$have_forgejo" = 1 ]; then
+    for fj_url in \
+      "https://$forgejo_host/**" \
+      "http://$forgejo_host/**" \
+      "ssh://git@$forgejo_ssh_host/**" \
+      "git@$forgejo_ssh_host:*/*" \
+      "git@$forgejo_ssh_host:*"; do
+      printf '[includeIf "hasconfig:remote.*.url:%s"]\n\tpath = %s/gitconfig-forgejo\n' \
+        "$fj_url" "$visible"
+    done
+  fi
+} >"$out/gitconfig"
+
+# The guard that keeps an agent off every branch but its own. git reads stdin as
+# "<local ref> <local oid> <remote ref> <remote oid>" lines, so buffer it: the
+# repository's own hook gets the same list afterwards.
+cat >"$out/hooks/pre-push" <<'EOF'
+#!/bin/sh
+# Written by bin/agent-git-wiring. An agent publishes only agent/* branches;
+# the default branch and other people's branches are the human's to push.
+set -u
+refs=$(mktemp "${TMPDIR:-/tmp}/agent-pre-push.XXXXXX") || exit 1
+trap 'rm -f "$refs"' EXIT
+cat >"$refs"
+status=0
+while read -r local_ref local_oid remote_ref remote_oid; do
+  [ -n "$remote_ref" ] || continue
+  case "$remote_ref" in
+  refs/heads/agent/*) continue ;;
+  esac
+  printf 'refusing to push %s: an agent pushes only to refs/heads/agent/*\n' "$remote_ref" >&2
+  status=1
+done <"$refs"
+if [ "$status" -ne 0 ]; then
+  printf 'Cut an agent/<topic> branch and push that instead.\n' >&2
+  exit 1
+fi
+# core.hooksPath hid the repository's own pre-push hook from git; run it. The
+# path cannot come from "git rev-parse --git-path": that already applies
+# core.hooksPath and would name this file again.
+own=$(git rev-parse --git-common-dir 2>/dev/null)/hooks/pre-push
+if [ -x "$own" ] && ! [ "$own" -ef "$0" ]; then
+  exec "$own" "$@" <"$refs"
+fi
+EOF
+chmod 755 "$out/hooks/pre-push"
+
+# The agent's commits credit the human as co-author, whose contributions the
+# squash merge otherwise loses.
+if [ -n "$human_name" ] && [ -n "$human_email" ]; then
+  # Single quotes cannot appear raw inside the hook's assignments.
+  q_name=$(printf '%s' "$human_name" | sed "s/'/'\\\\''/g")
+  q_email=$(printf '%s' "$human_email" | sed "s/'/'\\\\''/g")
+  cat >"$out/hooks/prepare-commit-msg" <<EOF
+#!/bin/sh
+# Written by bin/agent-git-wiring. Appends the human co-author trailer unless
+# the message already carries it.
+msg_file=\$1
+[ -n "\$msg_file" ] || exit 0
+human_name='$q_name'
+human_email='$q_email'
+grep -qF "Co-authored-by: \$human_name <\$human_email>" "\$msg_file" && exit 0
+printf '\nCo-authored-by: %s <%s>\n' "\$human_name" "\$human_email" >>"\$msg_file"
+EOF
+  chmod 755 "$out/hooks/prepare-commit-msg"
+else
+  rm -f "$out/hooks/prepare-commit-msg"
+fi

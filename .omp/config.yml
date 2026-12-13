@@ -189,8 +189,8 @@ bash:
     - match: security dump-keychain*
       approval: deny
     # Agents reached the human's GitHub token from the keyring and pushed with it
-    # (2026-11-24). git-bot-identity strips credentials from the env only, so deny
-    # the commands that fetch, switch or re-inject credentials by hand.
+    # (2026-11-24). An agent's own credentials come from its agent identity, so
+    # deny the commands that fetch, switch or re-inject the human's by hand.
     - match: "*gh auth token*"
       approval: deny
     - match: "*gh auth switch*"
@@ -305,6 +305,41 @@ bash:
       approval: deny
     - match: ":(){*"
       approval: deny
+    # --- No merges: the human's sign-off ---
+    # Agents commit as their own identity on a branch and open a PR; Tom reviews
+    # and squash-merges it in the web UI, and that merge is his approval. The push
+    # half of that rule lives in the pre-push hook that install.sh puts in the
+    # global core.hooksPath: it refuses every pushed remote ref but
+    # refs/heads/agent/*, and repo-protect applies the same rule at the forge.
+    # A glob cannot say "any ref except agent/*", so none tries; these rules only
+    # close the ways around the hook.
+    - match: "*gh pr merge*"
+      approval: deny
+    - match: "*fj pr merge*"
+      approval: deny
+    - match: "*gh api*/merge*"
+      approval: deny
+    - match: "*gh pr review*--approve*"
+      approval: deny
+    # `--no-verify` skips the hook; its glob has no `git` prefix so that
+    # `git -C repo push --no-verify` matches too. `git -c core.hooksPath=...` and
+    # `git config core.hooksPath ...` move the hook; GIT_CONFIG_GLOBAL, denied
+    # above with the credential material, drops the global file that sets it.
+    - match: "*push*--no-verify*"
+      approval: deny
+    - match: "*git *core.hooksPath*"
+      approval: deny
+    - match: "*git *core.hookspath*"
+      approval: deny
+    # --- A push naming an agent/ branch is the workflow's own step ---
+    # The hook checks the destination, so this pair only saves the prompt on the
+    # workflow's own push. Below, every other push still prompts. One destination
+    # per push keeps the allow honest.
+    - match: "*git push*agent/*"
+      approval: allow
+    # `git -C repo push` and `git -c k=v push`, which the plain form misses.
+    - match: "*git -*push*agent/*"
+      approval: allow
     - match: "*sudo *"
       approval: prompt
     - match: "*doas *"

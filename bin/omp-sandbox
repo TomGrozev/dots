@@ -2,11 +2,12 @@
 
 # omp-sandbox: run omp inside a bubblewrap sandbox.
 #
-# The goal is credential isolation, not a full jail: omp's own process must
-# still sign commits with the human's YubiKey through gpg-agent, so the human
-# keyring is reached only through gpg-agent's restricted extra socket. An agent
-# shell, by contrast, gets no D-Bus session bus, no SSH agent, no keyring files,
-# no ~/.config/gh and no writable human keyring.
+# The goal is credential isolation, not a full jail. The agent commits and
+# pushes as its own bot identity on a branch and opens a pull request; merging
+# that PR in the GitHub or Forgejo web UI is the human's sign-off. So the
+# sandbox holds no key that could sign as the human, no writable human keyring,
+# no D-Bus session bus, no SSH agent, no ~/.config/gh and no token for any
+# account but the agent's own.
 #
 # Writable trees are a narrow allowlist: agent state (sessions, logs, memory
 # databases) under ~/.omp/agent plus ~/.omp/{logs,cache,debug,wt} and the
@@ -21,28 +22,25 @@
 # cannot forge the stamp). Mounts are applied in order, so a later read-only
 # bind always shadows an earlier writable one.
 #
-# ~/dots is read-only inside the sandbox, because it holds the wrapper, the
-# host-executed install script and the git-bot-identity extension source the
-# host broker runs from. Set OMP_SANDBOX_DOTS_RW=1 to develop the dotfiles from
-# inside the sandbox; only then is ~/dots bound writable.
+# ~/dots is read-only inside the sandbox, because it holds the wrapper and the
+# host-executed install script. Set OMP_SANDBOX_DOTS_RW=1 to develop the
+# dotfiles from inside the sandbox; only then is ~/dots bound writable.
 #
-# Bot identity: the git-bot-identity extension's secrets stay on the host. This
-# wrapper starts the extension's broker (broker.ts) as a host process and binds
-# its grant socket at /run/gbi/grant.sock. The sandbox also gets the
-# co-author hooks read-only, a public-only copy of the bot keyring plus the bot
-# gpg-agent's restricted extra socket, and a deny gitconfig under /run/gbi. The
-# creds dir itself (~/.config/git-bot-identity) is never mounted, so the bot
-# token, signing-key.asc and the host bot keyring cannot be read inside. If the
-# bot is unconfigured or the broker fails to start, omp still runs, just
-# without bot access.
+# Git identity: the home is a tmpfs, so the agent's global git config is
+# generated per launch and bound at a fixed path (GIT_CONFIG_GLOBAL). It
+# includes the human ~/.gitconfig for the tooling (delta, editor, aliases) and
+# then overrides every identity key: the GitHub agent account for github.com,
+# the Forgejo agent account for the Forgejo host (selected by an includeIf on
+# the remote URL). Human signing is off everywhere; each forge's commits are
+# signed with that account's own key from
+# ~/.config/omp-agent/{github,forgejo}/gnupg, copied into the sandbox so the
+# host keyrings stay untouched. GitHub authenticates with the static token in
+# ~/.config/omp-agent/github/token; Forgejo with its ssh key.
 #
-# GPG: gpg needs the card-key stubs in private-keys-v1.d to find a smartcard
-# key, but it must never be able to export an on-disk secret key. So the
-# sandbox keyring is a fresh 0700 directory holding only the public keyring and
-# the *shadowed* card stubs (copied out of the human home, never mounted
-# writable). The restricted extra socket denies KEYWRAP_KEY, so even those
-# stubs export nothing: `gpg --export-secret-keys` ends in "nothing exported".
-# A real signing key never leaves the card.
+# Both forges' credentials and identities come from one file,
+# ~/.config/omp-agent/config.json. The whole directory is bound read-only at
+# /run/omp-agent and named by OMP_AGENT_CONFIG_DIR, so the tools inside read the
+# same config the host does without knowing this path.
 #
 # Shells: an interactive shell inside the sandbox sources .zshrc, so it needs
 # the oh-my-zsh tree (read-only: plugin updates belong to the host) and
@@ -211,17 +209,35 @@ case "${OMP_SANDBOX_DOTS_RW:-}" in
 *) dots_rw=0 ;;
 esac
 
+# Both forges' identities and credentials come from one config file, so read it
+# once here; a missing section leaves that forge's values empty and disables it.
+# One jq call in a fixed column order covers the launch path.
+agent_config=${OMP_AGENT_CONFIG_DIR:-$home_dir/.config/omp-agent}
+agent_ro=/run/omp-agent
+gh_owner=""
+gh_user=""
+gh_email=""
+gh_signing_key=""
+fj_host=""
+fj_ssh_host=""
+fj_user=""
+fj_email=""
+agent_fields=""
+if [ -r "$agent_config/config.json" ] && command -v jq >/dev/null 2>&1; then
+  agent_fields=$(jq -r '
+    (.github // {}) as $g | (.forgejo // {}) as $f
+    | [($g.owner // ""), ($g.user // ""), ($g.email // ""),
+       ($g.signingKey // ""),
+       ($f.host // ""), ($f.sshHost // ""), ($f.user // ""), ($f.email // "")]
+    | @tsv
+  ' "$agent_config/config.json" 2>/dev/null) || agent_fields=""
+fi
+IFS=$'\t' read -r gh_owner gh_user gh_email gh_signing_key \
+  fj_host fj_ssh_host fj_user fj_email <<<"$agent_fields"
+
 cleanup_paths=()
-# The bot broker is a host child process, so it outlives a sandbox that exits
-# by signal unless cleanup reaps it here.
-broker_pid=""
 cleanup() {
   local path
-  if [ -n "$broker_pid" ]; then
-    kill "$broker_pid" 2>/dev/null
-    wait "$broker_pid" 2>/dev/null || true
-    broker_pid=""
-  fi
   for path in "${cleanup_paths[@]}"; do
     rm -rf -- "$path"
   done
@@ -253,74 +269,6 @@ sweep_stale_tmp() {
 }
 sweep_stale_tmp
 
-# Bot access. The extension's secrets stay on the host: this wrapper starts its
-# broker, which serves grants over a 0600 socket, and stages only public
-# material for the sandbox. Any failure degrades to no bot access; it never
-# falls back to mounting the creds dir and never runs omp unsandboxed.
-#
-# Launched first, before the secret-tool and keyring staging below, so the
-# broker's own boot (a Bun start plus gpg/config probes) overlaps that work.
-creds_dir=$home_dir/.config/git-bot-identity
-gbi_tmp=""
-gbi_sock=""
-bot_gpg_home=""
-bot_extra_socket=""
-if [ -f "$creds_dir/config.json" ]; then
-  gbi_tmp=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gbi.XXXXXX") || gbi_tmp=""
-  if [ -z "$gbi_tmp" ]; then
-    warn "cannot create the bot broker directory; continuing without bot access"
-  else
-    chmod 700 "$gbi_tmp"
-    cleanup_paths+=("$gbi_tmp")
-    # The broker sits next to this script in the dotfiles checkout. Try the
-    # repo path first, then the common install locations, so a moved checkout
-    # degrades to a warning instead of a broken launch.
-    broker_ts=""
-    for ext_root in \
-      "$(dirname "$script_path")/../.omp/extensions/git-bot-identity" \
-      "$home_dir/dots/.omp/extensions/git-bot-identity" \
-      "$home_dir/.omp/extensions/git-bot-identity"; do
-      if [ -f "$ext_root/broker.ts" ]; then
-        broker_ts=$(readlink -f "$ext_root/broker.ts") || broker_ts=""
-        break
-      fi
-    done
-    if [ -z "$broker_ts" ]; then
-      warn "git-bot-identity broker.ts not found; continuing without bot access"
-    else
-      gbi_sock=$gbi_tmp/grant.sock
-      BUN_BE_BUN=1 "$real_omp" "$broker_ts" \
-        --socket "$gbi_sock" \
-        --creds-dir "$creds_dir" \
-        --view-dir /run/gbi </dev/null >>"$gbi_tmp/broker.log" 2>&1 &
-      broker_pid=$!
-      # Bounded wait: a hung broker must not hold the launch. 20 ms steps keep
-      # the launch's quantisation under one scheduler tick, 250 of them cap at
-      # the previous 5 s.
-      wait_ticks=0
-      while [ ! -S "$gbi_sock" ] && [ "$wait_ticks" -lt 250 ]; do
-        kill -0 "$broker_pid" 2>/dev/null || break
-        sleep 0.02
-        wait_ticks=$((wait_ticks + 1))
-      done
-      if [ -S "$gbi_sock" ]; then
-        # Same content lib/neutralize.ts writeDenyConfig writes: an empty
-        # credential helper, so git cannot retrieve credentials.
-        printf '[credential]\n\thelper =\n' >"$gbi_tmp/deny-gitconfig"
-        chmod 600 "$gbi_tmp/deny-gitconfig"
-      else
-        warn "git-bot-identity broker did not start; continuing without bot access"
-        kill "$broker_pid" 2>/dev/null
-        wait "$broker_pid" 2>/dev/null || true
-        broker_pid=""
-        gbi_sock=""
-      fi
-    fi
-  fi
-else
-  warn "git-bot-identity is not configured; continuing without bot access"
-fi
-
 # .zshenv reads the API keys from the login keyring, but the sandbox has no
 # D-Bus. Resolve them once here, on the host, when the caller's environment
 # does not already carry them (an agent shell inside omp inherits them).
@@ -335,30 +283,11 @@ if command -v secret-tool >/dev/null 2>&1; then
   fi
 fi
 
-# Fresh, writable GNUPGHOME: public keyring plus shadowed card stubs only.
-gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gpg.XXXXXX") || {
-  warn "cannot create the sandbox GPG home"
-  exit 1
-}
-cleanup_paths+=("$gpg_home")
-chmod 700 "$gpg_home"
+# The human keyring is never mounted: nothing in the sandbox signs as the
+# human any more. gpg still resolves a homedir, so record the path for the
+# secret refusal list below and leave the (empty, tmpfs) home as its homedir.
 human_gpg=$(env -u GNUPGHOME gpgconf --list-dirs homedir 2>/dev/null) || human_gpg=""
 [ -n "$human_gpg" ] || human_gpg="$home_dir/.gnupg"
-if [ -f "$human_gpg/pubring.kbx" ]; then
-  cp -p "$human_gpg/pubring.kbx" "$gpg_home/pubring.kbx"
-  chmod 600 "$gpg_home/pubring.kbx"
-fi
-mkdir -m 700 "$gpg_home/private-keys-v1.d"
-if [ -n "$human_gpg" ]; then
-  for key_file in "$human_gpg"/private-keys-v1.d/*.key; do
-    [ -e "$key_file" ] || continue
-    # Shadowed stubs are public metadata pointing at the card; a real on-disk
-    # secret key is deliberately not copied into the sandbox.
-    if head -c 4096 "$key_file" 2>/dev/null | grep -q 'shadowed-private-key'; then
-      cp -p "$key_file" "$gpg_home/private-keys-v1.d/"
-    fi
-  done
-fi
 
 # omp's in-process auto-update would try to write its read-only install; turn
 # it off for this run only (the user's config.yml keeps update.auto as they set
@@ -378,61 +307,6 @@ overlay=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-config.XXXXXX") || {
 cleanup_paths+=("$overlay")
 printf 'update:\n  auto: false\nmcp:\n  shared: false\n' >"$overlay"
 
-extra_socket=$(env -u GNUPGHOME gpgconf --list-dirs agent-extra-socket 2>/dev/null) || extra_socket=""
-
-# Bot signing: gpg inside the sandbox talks to the host bot gpg-agent through
-# its restricted extra socket. Two staged keyrings keep signing and listing
-# separate: /run/gbi/gnupg holds public keys only (so `gpg -K` there lists no
-# secret keys, and signature verification works), while /run/gbi/gnupg-sign
-# additionally gets the forwarded agent socket for write/native grants.
-bot_gpg_sign_home=""
-bot_agent_socket_sandbox=""
-if [ -S "$gbi_sock" ] && [ -d "$creds_dir/gnupg" ]; then
-  if command -v gpg-connect-agent >/dev/null 2>&1 && command -v gpgconf >/dev/null 2>&1; then
-    # /bye connects and starts the agent when it is not running yet.
-    gpg-connect-agent --homedir "$creds_dir/gnupg" /bye >/dev/null 2>&1 || true
-    bot_extra_socket=$(gpgconf --homedir "$creds_dir/gnupg" --list-dirs agent-extra-socket 2>/dev/null) || bot_extra_socket=""
-    if [ -n "$bot_extra_socket" ] && [ -S "$bot_extra_socket" ]; then
-      bot_gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-bot-gpg.XXXXXX") || bot_gpg_home=""
-      if [ -n "$bot_gpg_home" ]; then
-        chmod 700 "$bot_gpg_home"
-        cleanup_paths+=("$bot_gpg_home")
-        bot_gpg_sign_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-bot-sign.XXXXXX") || bot_gpg_sign_home=""
-        if [ -n "$bot_gpg_sign_home" ]; then
-          chmod 700 "$bot_gpg_sign_home"
-          cleanup_paths+=("$bot_gpg_sign_home")
-        else
-          warn "cannot create the bot signing keyring; bot commits will not sign"
-        fi
-        # Only the public keyring: gpg recreates trustdb.gpg on demand, and a
-        # stale trust database would only import stale trust decisions.
-        if [ -f "$creds_dir/gnupg/pubring.kbx" ]; then
-          cp -p "$creds_dir/gnupg/pubring.kbx" "$bot_gpg_home/pubring.kbx"
-          chmod 600 "$bot_gpg_home/pubring.kbx"
-          if [ -n "$bot_gpg_sign_home" ]; then
-            cp -p "$creds_dir/gnupg/pubring.kbx" "$bot_gpg_sign_home/pubring.kbx"
-            chmod 600 "$bot_gpg_sign_home/pubring.kbx"
-          fi
-        fi
-        # gpg derives the socket directory from a hash of the homedir string,
-        # so ask gpgconf for the agent-socket path inside the sandbox instead
-        # of guessing. XDG_RUNTIME_DIR mirrors the value the sandbox will see.
-        # The client looks for the plain socket name, not `.extra`.
-        bot_agent_socket_sandbox=$(XDG_RUNTIME_DIR="$runtime_dir" gpgconf --homedir /run/gbi/gnupg-sign --list-dirs agent-socket 2>/dev/null) || bot_agent_socket_sandbox=""
-        if [ -z "$bot_agent_socket_sandbox" ]; then
-          warn "cannot derive the bot gpg socket path; bot commits may not sign"
-        fi
-      else
-        warn "cannot create the bot keyring; continuing without bot signing"
-      fi
-    else
-      warn "the host bot gpg-agent is not usable; continuing without bot signing"
-    fi
-  else
-    warn "gpgconf or gpg-connect-agent missing; continuing without bot signing"
-  fi
-fi
-
 # Agent shells inside the sandbox must reach the real binary when they run
 # `omp`; otherwise ~/.local/bin/omp (the wrapper symlink) re-enters bwrap.
 # A one-entry shim directory shadows only omp, so ~/.local/bin stays on PATH
@@ -449,13 +323,6 @@ old_ifs=$IFS
 IFS=:
 for dir in $PATH; do
   [ -n "$dir" ] || continue
-  # git-bot-identity prepends per-process shim dirs to agent shells; omp
-  # installs its own, so an inherited one must not shadow the real gh/git. The
-  # creds dir is not mounted, but a host PATH entry is still dropped; sandbox
-  # mode installs its shim at /tmp/gbi-shim instead.
-  case "$dir" in
-  "$home_dir/.config/git-bot-identity/shim" | "$home_dir/.config/git-bot-identity/shim-"*) continue ;;
-  esac
   clean_path=${clean_path:+$clean_path:}$dir
 done
 IFS=$old_ifs
@@ -488,22 +355,18 @@ bwrap_args=(
 add_ro() { [ -e "$1" ] && bwrap_args+=(--ro-bind "$1" "$1"); }
 add_rw() { [ -e "$1" ] && bwrap_args+=(--bind "$1" "$1"); }
 
-# /run is a fresh tmpfs, so every directory the sockets need must be created.
-# Track them so the human and bot signing paths do not emit the same --dir.
-runtime_dirs=""
-add_0700_dir() {
-  case " $runtime_dirs " in *" $1 "*) return 0 ;; esac
-  runtime_dirs="$runtime_dirs $1"
-  bwrap_args+=(--perms 0700 --dir "$1")
-}
-
 add_ro /opt
 add_ro /sys
+# The user namespace maps only the caller's uid, so root-owned files show as
+# nobody, and ssh refuses any Include'd config not owned by root or the user
+# ("Bad owner or permissions"). The drop-ins (systemd's vsock proxy, Rex) are
+# host conveniences the agent's ssh does not need, so mask them.
+[ -d /etc/ssh/ssh_config.d ] && bwrap_args+=(--tmpfs /etc/ssh/ssh_config.d)
 
-# Workspace. ~/dots holds host-executed code (this wrapper, install.sh, the
-# bot broker's extension source), so it is read-only unless the caller opts in
-# to developing the dotfiles from inside. The gh config inside it is masked
-# even then: it carries the human's GitHub token.
+# Workspace. ~/dots holds host-executed code (this wrapper and install.sh), so
+# it is read-only unless the caller opts in to developing the dotfiles from
+# inside. The gh config inside it is masked even then: it carries the human's
+# GitHub token.
 if [ "$dots_rw" = 1 ]; then
   add_rw "$home_dir/dots"
 else
@@ -535,8 +398,6 @@ fi
 
 # Agent toolchains. ~/.local is read-only: it holds the omp binary and the
 # sandbox wrapper, and the keyring directory is masked separately.
-# ~/.config/git-bot-identity is deliberately absent: the bot broker below
-# exposes only its socket and public material, never the creds dir.
 add_rw "$home_dir/.config/r3"
 
 # Caches: the tree is read-only except the package/build caches tools rewrite.
@@ -567,6 +428,15 @@ add_ro "$home_dir/.asdf"
 if [ -d "$home_dir/.local" ]; then
   bwrap_args+=(--ro-bind "$home_dir/.local" "$home_dir/.local")
   bwrap_args+=(--tmpfs "$home_dir/.local/share/keyrings")
+  # fj keeps the human's Forgejo token in this dir and has no env override, so
+  # mask it, then bind the keys.json of the agent's Forgejo account (made by
+  # ~/.config/omp-agent/forgejo/register.sh) when it exists.
+  if [ -d "$home_dir/.local/share/forgejo-cli" ]; then
+    bwrap_args+=(--tmpfs "$home_dir/.local/share/forgejo-cli")
+    agent_fj_keys=$agent_config/forgejo/fj/forgejo-cli/keys.json
+    [ -f "$agent_fj_keys" ] &&
+      bwrap_args+=(--ro-bind "$agent_fj_keys" "$home_dir/.local/share/forgejo-cli/keys.json")
+  fi
   # Data that interactive tools rewrite as they run: zoxide's database,
   # direnv's allow-list, and the per-tool directories inside ~/.local/state.
   for writable in state share/zoxide share/direnv; do
@@ -574,28 +444,203 @@ if [ -d "$home_dir/.local" ]; then
   done
 fi
 
+# git pushes to the Forgejo host as the agent account: bin/agent-git-wiring
+# writes the ssh config with the agent's key and the instance's pinned
+# known_hosts, bound below at ~/.ssh/config. The human's SSH agent is unset, and
+# GIT_SSH_COMMAND is avoided because the safety net blocks every git network
+# command while it is set.
+forgejo_agent=$agent_config/forgejo
+
+# Both forges' credentials, bound read-only at one fixed path: git's GitHub
+# credential helper and the gh shim read github/token there, the Forgejo ssh
+# config above points at the agent's key, and every tool inside reads
+# config.json through OMP_AGENT_CONFIG_DIR.
+#
+# ponytail: the GitHub token is readable by the agent. That is deliberate: the
+# account is a plain write collaborator on the repositories it pushes to, the
+# rulesets confine it to agent/**, and only the human can merge a PR, so a
+# leaked token still cannot put a change on the default branch. The upgrade path
+# is a host-side token broker so only a short-lived token crosses in.
+if [ -d "$agent_config" ]; then
+  bwrap_args+=(--ro-bind "$agent_config" "$agent_ro")
+  bwrap_args+=(--setenv OMP_AGENT_CONFIG_DIR "$agent_ro")
+fi
+
+# The home is a tmpfs, so the agent's global git config is generated per launch
+# and bound at a fixed path. It includes the human ~/.gitconfig for the tooling
+# (aliases, delta, editor) and then overrides identity, signing and the
+# github.com credential path.
+# The first secret key in an agent keyring, which is the key id its commit
+# signatures display.
+first_secret_key() {
+  local homedir=$1 colons
+  [ -d "$homedir" ] || return 0
+  command -v gpg >/dev/null 2>&1 || return 0
+  colons=$(GNUPGHOME=$homedir gpg --list-secret-keys --with-colons 2>/dev/null) || return 0
+  printf '%s\n' "$colons" | awk -F: '/^fpr:/ { print $10; exit }'
+}
+
+# One keyring holds both agent keys and one wrapper pins GNUPGHOME for both, so
+# each forge's section names its own key by fingerprint rather than relying on a
+# per-forge wrapper. gpg must be able to write next to the keyrings, so they are
+# copied into a private temp dir: the human's keyring stays untouched and is
+# never mounted.
+gpg_home=""
+gh_key=$gh_signing_key
+[ -n "$gh_key" ] || gh_key=$(first_secret_key "$agent_config/github/gnupg")
+if [ -n "$gh_key" ] && [ ! -d "$agent_config/github/gnupg" ]; then
+  gh_key=""
+  warn "no GPG keyring at $agent_config/github/gnupg; GitHub commits stay unsigned"
+fi
+fj_key=$(first_secret_key "$forgejo_agent/gnupg")
+if [ -d "$agent_config/github/gnupg" ] || [ -d "$forgejo_agent/gnupg" ]; then
+  gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gnupg.XXXXXX") || {
+    warn "cannot create the sandbox GPG home"
+    exit 1
+  }
+  cleanup_paths+=("$gpg_home")
+  chmod 700 "$gpg_home"
+  if [ -d "$agent_config/github/gnupg" ]; then
+    cp -a "$agent_config/github/gnupg/." "$gpg_home/" || {
+      warn "cannot copy the GitHub GPG keyring"
+      exit 1
+    }
+  fi
+  # Import the second keyring rather than copying it: a second cp -a would
+  # overwrite pubring.kbx and leave only one key.
+  if [ -d "$forgejo_agent/gnupg" ] && command -v gpg >/dev/null 2>&1; then
+    GNUPGHOME=$forgejo_agent/gnupg gpg --batch --armor --export-secret-keys 2>/dev/null |
+      GNUPGHOME=$gpg_home gpg --batch --import 2>/dev/null || true
+  fi
+  # GNUPGHOME is unset inside (see below), so a wrapper pins it instead.
+  real_gpg=$(command -v gpg) || real_gpg=/usr/bin/gpg
+  printf '%s\n' '#!/bin/sh' \
+    'exec env GNUPGHOME=/run/omp-agent-gnupg '"$real_gpg"' "$@"' \
+    >"$shim_dir/gpg-omp-agent"
+  chmod 755 "$shim_dir/gpg-omp-agent"
+  bwrap_args+=(--bind "$gpg_home" /run/omp-agent-gnupg)
+fi
+
+# GitHub's agent account: the identity, plus its own keyring when one is
+# configured. The account name and email are the commit attribution (the
+# noreply address GitHub accepts for it).
+if [ -z "$gh_user" ]; then
+  gh_user=omp-agent
+  gh_email=omp-agent@invalid
+  warn "no github.user in $agent_config/config.json; commits use $gh_user <$gh_email>"
+elif [ -z "$gh_email" ]; then
+  gh_email=$gh_user@invalid
+  warn "no github.email in $agent_config/config.json; commits use $gh_email"
+fi
+if [ -n "$fj_user" ] && [ -z "$fj_email" ]; then
+  fj_email=$fj_user@invalid
+  warn "no Forgejo agent email in $agent_config/config.json; commits there use $fj_email"
+fi
+
+# Both forges' identities, signing keys and hooks come from the shared
+# generator. It writes files for a home git can be pointed at; here they land in
+# a temp dir bound read-only at /run/omp-agent-git, so the paths inside the
+# generated files name that fixed location rather than the host's temp path.
+agent_wiring=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-git.XXXXXX") || {
+  warn "cannot create the sandbox git wiring dir"
+  exit 1
+}
+cleanup_paths+=("$agent_wiring")
+wiring_ro=/run/omp-agent-git
+wiring_args=(
+  --creds "$agent_ro"
+  --creds-source "$agent_config"
+  --out "$agent_wiring"
+  --visible "$wiring_ro"
+  --github-name "$gh_user"
+  --github-email "$gh_email"
+)
+[ -n "$gh_key" ] && wiring_args+=(--github-key "$gh_key")
+[ -n "$gpg_home" ] && wiring_args+=(--gpg-program /run/omp-sandbox-bin/gpg-omp-agent)
+if [ -n "$fj_user" ] && [ -n "$fj_host" ]; then
+  wiring_args+=(--forgejo-host "$fj_host" --forgejo-user "$fj_user")
+  [ -n "$fj_ssh_host" ] && wiring_args+=(--forgejo-ssh-host "$fj_ssh_host")
+  [ -n "$fj_email" ] && wiring_args+=(--forgejo-email "$fj_email")
+  [ -n "$fj_key" ] && wiring_args+=(--forgejo-key "$fj_key")
+fi
+"$(dirname "$script_path")/agent-git-wiring" "${wiring_args[@]}" || {
+  warn "cannot generate the agent git wiring"
+  exit 1
+}
+bwrap_args+=(--ro-bind "$agent_wiring" "$wiring_ro")
+if [ -f "$agent_wiring/ssh-config" ]; then
+  bwrap_args+=(--ro-bind "$agent_wiring/ssh-config" "$home_dir/.ssh/config")
+fi
+
+gitconfig=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-gitconfig.XXXXXX") || {
+  warn "cannot create the sandbox git config"
+  exit 1
+}
+cleanup_paths+=("$gitconfig")
+{
+  printf '%s\n' \
+    '# Generated by bin/omp-sandbox for this launch; edit ~/.gitconfig instead.'
+  if [ -n "$gh_owner" ]; then
+    printf '%s\n' \
+      "# The human ~/.gitconfig (included below) rewrites the human's own" \
+      "# https://github.com/$gh_owner/ remotes to SSH, since their key lives on the" \
+      "# host. The sandbox has no GitHub SSH key, so those remotes must stay on" \
+      '# HTTPS for the agent token. git keeps the first of two equally long' \
+      '# insteadOf matches, so this section has to come before the include.' \
+      "[url \"https://github.com/$gh_owner/\"]" \
+      "	insteadOf = https://github.com/$gh_owner/" \
+      "	insteadOf = git@github.com:$gh_owner/" \
+      "	insteadOf = ssh://git@github.com/$gh_owner/" \
+      "[url \"http://github.com/$gh_owner/\"]" \
+      "	insteadOf = http://github.com/$gh_owner/"
+  fi
+  # Only what is sandbox-specific lives here: the human's ~/.gitconfig for the
+  # tooling (aliases, delta, editor). The agent identities, signing keys,
+  # credential helper and hooks are the included wiring file.
+  printf '%s\n' \
+    '[include]' \
+    '	path = ~/.gitconfig' \
+    '[include]' \
+    "	path = $wiring_ro/gitconfig"
+} >"$gitconfig"
+bwrap_args+=(
+  --ro-bind "$gitconfig" /run/omp-sandbox-gitconfig
+  --setenv GIT_CONFIG_GLOBAL /run/omp-sandbox-gitconfig
+)
+
+# gh as the agent account. gh reads ~/.config/gh otherwise, which the sandbox
+# does not carry, and the wiring's credential helper covers git alone; the shim
+# supplies the token only when the caller has none, so a GH_TOKEN in the agent
+# shell still wins.
+gh_token_file=$agent_ro/github/token
+real_gh=$(command -v gh 2>/dev/null) || real_gh=""
+if [ -r "$agent_config/github/token" ] && [ -n "$real_gh" ]; then
+  printf '%s\n' \
+    '#!/bin/sh' \
+    '# gh as the agent account: supply its token only when the caller has' \
+    '# none, so a GH_TOKEN in the agent shell still wins.' \
+    'if [ -z "${GH_TOKEN:-}" ] && [ -r '"$gh_token_file"' ]; then' \
+    '  GH_TOKEN=$(cat '"$gh_token_file"') || exit 0' \
+    '  export GH_TOKEN' \
+    'fi' \
+    "exec $real_gh \"\$@\"" >"$shim_dir/gh"
+  chmod 755 "$shim_dir/gh"
+fi
+
 # oh-my-zsh, with its powerlevel10k theme and the plugins under custom/, is the
 # framework .zshrc sources. Read-only: plugin updates belong to the host.
 add_ro "$home_dir/.oh-my-zsh"
 
-# Read-only identity files: commit_as_me reads user.name/user.email and signs
-# from these, and no agent write path needs them. The dotfiles themselves are
-# recreated as symlinks into ~/dots by the scan below.
+# Read-only identity files: the generated git config above includes
+# ~/.gitconfig from ~/dots, and no agent write path needs either tree. The
+# dotfiles themselves are recreated as symlinks into ~/dots by the scan below.
 add_ro "$home_dir/.agents"
 add_ro "$home_dir/.diagram-design"
 
-# The sandbox keyring (see the header). Bind it over the human default homedir
-# so gpg, git and pinentry agree on the path, and unset any inherited
-# GNUPGHOME. The bot keyring lives at /run/gbi/gnupg and the extension selects
-# it per bot commit.
-bwrap_args+=(--bind "$gpg_home" "$human_gpg")
+# Nothing signs as the human, so the human keyring is never available: the home
+# is a tmpfs, GNUPGHOME is unset, and the secret list below refuses a cwd that
+# would carry the keyring back in.
 bwrap_args+=(--unsetenv GNUPGHOME)
-
-# gpg-agent's restricted extra socket, at the path the client expects.
-if [ -n "$extra_socket" ] && [ -S "$extra_socket" ]; then
-  add_0700_dir "$runtime_dir/gnupg"
-  bwrap_args+=(--bind "$extra_socket" "$runtime_dir/gnupg/S.gpg-agent")
-fi
 
 # Wayland (TUI clipboard/paste) and pipewire are sockets, not the session bus.
 if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "$runtime_dir/$WAYLAND_DISPLAY" ]; then
@@ -605,9 +650,8 @@ for sock in pipewire-0 captain-miao miao; do
   [ -e "$runtime_dir/$sock" ] && bwrap_args+=(--ro-bind "$runtime_dir/$sock" "$runtime_dir/$sock")
 done
 
-# Credential transport and session services the sandbox must not see. GPG_TTY
-# is set to the caller's terminal, because pinentry runs on the host agent and
-# opens that path itself.
+# Credential transport and session services the sandbox must not see. No host
+# gpg-agent is reached: signing here never leaves the sandbox.
 bwrap_args+=(
   --unsetenv DBUS_SESSION_BUS_ADDRESS
   --unsetenv SSH_AUTH_SOCK
@@ -617,9 +661,6 @@ bwrap_args+=(
   --unsetenv GH_ENTERPRISE_TOKEN
   --unsetenv GITHUB_ENTERPRISE_TOKEN
   --unsetenv GH_CONFIG_DIR
-  # Only the broker below may provide a grant socket; an inherited value from
-  # another sandbox would point at a socket that does not exist here.
-  --unsetenv GBI_GRANT_SOCK
   --setenv XDG_RUNTIME_DIR "$runtime_dir"
   --setenv PATH "$clean_path"
   --setenv OMP_SANDBOX 1
@@ -629,12 +670,6 @@ bwrap_args+=(
 # The host server socket is not in this runtime dir, so an agent shell would
 # either fail to attach or spawn a sandbox-only server; opt out instead.
 bwrap_args+=(--setenv ZELLIJ_AUTOATTACH 0)
-caller_tty=$(tty 2>/dev/null) || caller_tty=""
-if [ -n "$caller_tty" ] && [ "$caller_tty" != "not a tty" ]; then
-  bwrap_args+=(--setenv GPG_TTY "$caller_tty")
-else
-  bwrap_args+=(--unsetenv GPG_TTY)
-fi
 
 # Run from the caller's directory. A project often sits directly in $HOME
 # (~/the-g-house), so a cwd under the home tmpfs is bound too: only that one
@@ -653,17 +688,19 @@ pwd_real=$(readlink -f "$PWD" 2>/dev/null) || pwd_real=$PWD
 case "$pwd_real" in
 "$home_dir" | / | /home | /tmp | /run | /dev | /proc | /sys | /usr | /etc | /opt) cwd_bind=0 ;;
 esac
+# ~/.config/git-bot-identity is a leftover from the removed bot extension and
+# may still hold a classic PAT, so it stays off limits like the rest. So does
+# ~/.config/omp-agent: it holds both forges' keys, and only the read-only bind
+# at /run/omp-agent may expose them.
 for secret in "$human_gpg" "$home_dir/.gnupg" "$home_dir/.ssh" "$home_dir/.local" \
   "$home_dir/.config/gh" "$home_dir/.config/git-bot-identity" \
-  "$home_dir/.cc-safety-net"; do
+  "$agent_config" "$home_dir/.cc-safety-net"; do
   [ -n "$secret" ] || continue
   # A cwd inside a secret dir would bind the real files back in; a cwd that is
   # an ancestor of one would bind the whole tree.
   case "$pwd_real" in "$secret" | "$secret/"*) cwd_bind=0 ;; esac
   case "$secret/" in "$pwd_real/"*) cwd_bind=0 ;; esac
 done
-# A cwd inside the bot creds dir would bind the dir back in, secrets included.
-case "$pwd_real/" in "$home_dir/.config/git-bot-identity/"*) cwd_bind=0 ;; esac
 
 cwd_mounted=0
 for root in "$home_dir/Projects" "$home_dir/dots" "$home_dir/go" \
@@ -689,7 +726,8 @@ scan_dots_links() {
     [ -n "$link" ] || continue
     case "$link" in
     "$home_dir/.config/gh") continue ;;
-    # Never re-expose the bot creds dir, even if it is a symlink into ~/dots.
+    # Never re-expose the leftover bot creds dir, even if it is a symlink into
+    # ~/dots.
     "$home_dir/.config/git-bot-identity") continue ;;
     esac
     case "$target" in
@@ -718,49 +756,14 @@ if [ "$cwd_bind" = 1 ]; then
   fi
 fi
 
-# Bot access: the host broker's socket plus public-only material. The creds dir
-# itself is never bound, so its token, signing key and host keyring stay out.
-if [ -S "$gbi_sock" ]; then
-  bwrap_args+=(--perms 0700 --dir /run/gbi)
-  bwrap_args+=(--bind "$gbi_sock" /run/gbi/grant.sock)
-  bwrap_args+=(--bind "$gbi_tmp/deny-gitconfig" /run/gbi/deny-gitconfig)
-  bwrap_args+=(--setenv GBI_GRANT_SOCK /run/gbi/grant.sock)
-  if [ -d "$creds_dir/hooks" ]; then
-    bwrap_args+=(--ro-bind "$creds_dir/hooks" /run/gbi/hooks)
-  else
-    # The broker normally installs the hooks before serving the socket; an
-    # empty dir keeps the path in the broker env valid if it has not yet.
-    warn "bot co-author hooks missing at $creds_dir/hooks"
-    bwrap_args+=(--perms 0755 --dir /run/gbi/hooks)
-  fi
-  if [ -n "$bot_gpg_home" ]; then
-    # Public keys only: listing here shows no secret keys, and read-grant
-    # verification still finds the bot's public key.
-    bwrap_args+=(--bind "$bot_gpg_home" /run/gbi/gnupg)
-  fi
-  if [ -n "$bot_gpg_sign_home" ] && [ -n "$bot_extra_socket" ]; then
-    bwrap_args+=(--bind "$bot_gpg_sign_home" /run/gbi/gnupg-sign)
-    # The restricted extra socket must land on the agent-socket path gpg
-    # derives inside the sandbox; `.extra` is not what a client dials.
-    if [ -n "$bot_agent_socket_sandbox" ]; then
-      bot_sock_dir=$(dirname "$bot_agent_socket_sandbox")
-      add_0700_dir "$runtime_dir/gnupg"
-      [ "$bot_sock_dir" = "$runtime_dir/gnupg" ] || add_0700_dir "$bot_sock_dir"
-      bwrap_args+=(--bind "$bot_extra_socket" "$bot_agent_socket_sandbox")
-    fi
-    # Plain path fallback for clients that skip the hashed socket dir.
-    bwrap_args+=(--bind "$bot_extra_socket" /run/gbi/gnupg-sign/S.gpg-agent)
-  fi
-fi
-
-# A grant taken in the caller's shell exports the bot PAT through
-# GIT_CONFIG_VALUE_n, and identity/ssh overrides follow the same route; none
-# of them may cross into the sandbox. bwrap --unsetenv cannot glob, so drop
-# them from the inherited environment here. The grant path re-adds them per
-# git call.
+# GIT_CONFIG_VALUE_n and identity/ssh overrides exported in the caller's shell
+# would override the git config the agent's commits rely on; bwrap --unsetenv
+# cannot glob, so drop them from the inherited environment here. The sandbox's
+# own GIT_CONFIG_GLOBAL is a bwrap --setenv, applied inside, so this does not
+# remove it.
 for var in "${!GIT_@}"; do
   case "$var" in
-  GIT_CONFIG_* | GIT_AUTHOR_* | GIT_COMMITTER_* | GIT_BOT_* | GIT_SSH_COMMAND)
+  GIT_CONFIG_* | GIT_AUTHOR_* | GIT_COMMITTER_* | GIT_SSH_COMMAND)
     unset "$var"
     ;;
   esac

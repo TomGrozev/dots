@@ -4,8 +4,8 @@
 // from an agent unless `R3_AGENT_SESSION` is set. Its `--human` flag must never
 // be used by an agent. omp exports no such variable, so this extension derives
 // one from the session ID and writes it into the omp process environment.
-// Every bash child inherits it, the same seam the git-bot-identity extension
-// uses for its environment.
+// Every bash child inherits it, because the value lives in the omp process
+// environment rather than in the tool call.
 //
 // The value is `omp:<session id>`, stable for that session's whole life and
 // distinct per top-level session. omp keeps one process across `/new`,

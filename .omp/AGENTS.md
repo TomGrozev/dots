@@ -8,6 +8,9 @@ line are yours; workers do bounded legwork and see only their brief.
   public contract or an external system, secrets. Local commits are not publishing; a push
   publishes every local commit, so the push question covers them. Skills add their gates;
   otherwise decide, state the assumption, batch into one `ask`.
+- **Land through PRs.** Work happens on a branch, and landing means opening a pull request.
+  Never push to the default branch, never merge, never approve a review: a merge is the human's
+  sign-off. Opening a PR pushes the branch, so it counts as publishing and follows the ask rule.
 - **Fork paths.** `docs/agents/…` paths mean the project repo; in a fork, those and its root docs
   (`GLOSSARY.md`, `CODING_STANDARDS.md`, ADRs) sit under `.omp/` (`skill://onboard/FORK.md`).
 - **Memory.** Nothing is saved automatically: a turn reaches long-term memory only through

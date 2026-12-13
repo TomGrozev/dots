@@ -13,7 +13,7 @@ Each gate is one review round on the ticket's r3 diff (`skill://r3`). A ticket c
 
 The module layout, public function heads and types, persisted data shape, and cross-module contracts.
 
-A **load-bearing surface** is the part of that surface worth a review gate, because changing it later is hard to reverse. The `before build` reasons that mark it are Migration, An outside contract and New structure. For a new module the load-bearing part is its layout and public heads; for a copied shape, the shape itself. Internal functions, types and private helpers inside an existing module are surface but not load-bearing: they go afk, and the review is offered at landing (`land` review, `skill://land/REVIEW.md`), not promised.
+A **load-bearing surface** is the part of that surface worth a review gate, because changing it later is hard to reverse. The `before build` reasons that mark it are Migration, An outside contract and New structure. For a new module the load-bearing part is its layout and public heads; for a copied shape, the shape itself. Internal functions, types and private helpers inside an existing module are surface but not load-bearing: they go afk, and their review is the PR review at landing (`skill://land/PR.md`), not a separate gate.
 
 ## Shape review
 
