@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 
 # repo-protect: configure a repository so the only way into its default branch
-# is a reviewed PR, squash-merged from the forge's web UI.
+# is a reviewed PR, squash-merged from the forge's web UI, and so the agent can
+# only write refs under `agent/`, on both forges.
 #
 # Run this as yourself, outside the sandbox: GitHub reads your own `gh` token,
 # Forgejo reads $FORGEJO_TOKEN or the token `fj auth login` saved. Agents never
@@ -19,6 +20,7 @@ set -euo pipefail
 
 GITHUB_API=https://api.github.com
 RULESET_NAME=default-branch
+AGENT_RULESET_NAME=agent-branches
 
 # The owner keeps an escape hatch: on GitHub the ruleset bypasses the repository
 # admin role, and on Forgejo branch protection leaves apply_to_admins false, so
@@ -27,10 +29,30 @@ GITHUB_SETTINGS='{"allow_squash_merge":true,"allow_merge_commit":false,"allow_re
 # PR_TITLE + COMMIT_MESSAGES keeps the agents' Co-authored-by trailers, which
 # is what counts their commits toward the owner's contribution graph.
 GITHUB_RULESET='{"name":"default-branch","target":"branch","enforcement":"active","conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_code_owner_review":false,"require_last_push_approval":true,"required_review_thread_resolution":false,"allowed_merge_methods":["squash"]}}]}'
+# Scope ruleset: every branch except agent/** takes only bypass-permission
+# writes, so the agent (a plain write collaborator, no bypass) can create,
+# update and delete nothing outside agent/**. Tom is the repository admin and
+# bypasses the ruleset "always", so a web-UI squash merge into feature-x or an
+# emergency push is unaffected. A merge is a push by the merging actor, so the
+# bypass applies to it too.
+GITHUB_AGENT_RULESET='{"name":"agent-branches","target":"branch","enforcement":"active","conditions":{"ref_name":{"include":["~ALL"],"exclude":["refs/heads/agent/**"]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}]}'
 
 FORGEJO_REPO_EDIT='{"allow_merge_commits":false,"allow_rebase":false,"allow_rebase_explicit":false,"allow_rebase_update":false,"allow_squash_merge":true,"allow_fast_forward_only_merge":false,"allow_manual_merge":false,"default_merge_style":"squash","default_delete_branch_after_merge":true}'
 # branch_name is only accepted on create; Forgejo deprecated it for edits.
 FORGEJO_PROTECT='{"enable_push":false,"enable_push_whitelist":false,"required_approvals":1,"dismiss_stale_approvals":true,"ignore_stale_approvals":false,"block_on_rejected_reviews":true,"block_on_outdated_branch":false,"enable_merge_whitelist":false,"apply_to_admins":false}'
+# Every branch except agent/**: push stays enabled but goes through the push
+# whitelist, which holds only the repository owner. The body is completed at
+# run time with the owner's login and with the rule name below.
+FORGEJO_OTHER_BRANCHES_PROTECT='{"enable_push":true,"enable_push_whitelist":true,"required_approvals":1,"dismiss_stale_approvals":true,"ignore_stale_approvals":false,"block_on_rejected_reviews":true,"block_on_outdated_branch":false,"enable_merge_whitelist":false,"apply_to_admins":false}'
+# Forgejo 15 has no rule priority: a branch is governed by the first rule in
+# FindRepoProtectedBranchRules order, which is plain names first and then globs
+# by created_unix, so a `**` catch-all created after agent/** is not a reliable
+# way to leave agent/** alone. This rule instead spells out the complement of
+# agent/** as a glob: anything not starting with "agent/" (each alternative
+# excludes one more character when the prefix could still match), plus the bare
+# branch name "agent". agent/** itself therefore matches no rule and stays an
+# ordinary unprotected branch the agent can create, update and delete.
+FORGEJO_OTHER_BRANCHES_RULE='{[!a]**,a[!g]**,ag[!e]**,age[!n]**,agen[!t]**,agent[!/]**,agent}'
 
 DRY_RUN=0
 TARGET=
@@ -45,10 +67,10 @@ usage() {
   cat <<'EOF'
 usage: repo-protect [--dry-run] [<remote-url-or-owner/repo>]
 
-Configure the repository for reviewed, squash-only pull request merges. The
-target defaults to the origin remote of the current directory; a bare
-owner/repo is taken to mean github.com. Any other host must be the configured
-Forgejo host or ssh host.
+Configure the repository for reviewed, squash-only pull request merges, and
+confine the agent's writes to branches under agent/. The target defaults to the
+origin remote of the current directory; a bare owner/repo is taken to mean
+github.com. Any other host must be the configured Forgejo host or ssh host.
 
   --dry-run   print the requests instead of sending them. Reads the target's
               public state without credentials to shape the output, so
@@ -161,10 +183,26 @@ json_field() {
   jq -r "$1" <<<"$2" 2>/dev/null || printf 'null\n'
 }
 
+# Creates the named repository ruleset, or updates it in place when one of that
+# name already exists. Prints the verb it performed.
+ensure_github_ruleset() {
+  local name=$1 body=$2 id
+  id=$(fetch "$GITHUB_API/repos/$OWNER/$REPO/rulesets?per_page=100" |
+    jq -r --arg name "$name" '[.[] | select(.name == $name) | .id] | first // empty')
+  if [ -n "$id" ]; then
+    request PUT "$GITHUB_API/repos/$OWNER/$REPO/rulesets/$id" "$body"
+    printf 'updated\n'
+  else
+    request POST "$GITHUB_API/repos/$OWNER/$REPO/rulesets" "$body"
+    printf 'created\n'
+  fi
+}
+
 # github.com: squash-only settings, then a ruleset that requires a review and
-# blocks force-push and deletion on the default branch.
+# blocks force-push and deletion on the default branch, and one that leaves only
+# agent/** writable without bypass permission.
 protect_github() {
-  local token repo_json private existing verb
+  local token repo_json private verb
   token=$(gh auth token --hostname github.com 2>/dev/null) ||
     die "github.com: no gh token; run 'gh auth login' first"
   TOKEN=$token
@@ -181,16 +219,11 @@ protect_github() {
     return 0
   fi
 
-  existing=$(fetch "$GITHUB_API/repos/$OWNER/$REPO/rulesets?per_page=100" |
-    jq -r --arg name "$RULESET_NAME" '[.[] | select(.name == $name) | .id] | first // empty')
-  verb=created
-  if [ -n "$existing" ]; then
-    request PUT "$GITHUB_API/repos/$OWNER/$REPO/rulesets/$existing" "$GITHUB_RULESET"
-    verb=updated
-  else
-    request POST "$GITHUB_API/repos/$OWNER/$REPO/rulesets" "$GITHUB_RULESET"
-  fi
+  verb=$(ensure_github_ruleset "$RULESET_NAME" "$GITHUB_RULESET")
   say "ruleset $RULESET_NAME: $verb: 1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion"
+
+  verb=$(ensure_github_ruleset "$AGENT_RULESET_NAME" "$GITHUB_AGENT_RULESET")
+  say "ruleset $AGENT_RULESET_NAME: $verb: only the repository admin may create, update or delete branches outside agent/**"
 }
 
 forgejo_stored_token() {
@@ -200,9 +233,10 @@ forgejo_stored_token() {
 }
 
 # The Forgejo host: the agent gets write access, the repo only offers squash
-# merges, and the default branch takes no direct pushes.
+# merges, the default branch takes no direct pushes, and every other branch
+# outside agent/** takes pushes only from the owner.
 protect_forgejo() {
-  local token repo_json branch encoded http body verb
+  local token repo_json branch encoded http body verb owner_login owner_type
   if [ -n "${FORGEJO_TOKEN:-}" ]; then
     token=$FORGEJO_TOKEN
   else
@@ -234,6 +268,31 @@ protect_forgejo() {
     request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$body"
   fi
   say "branch protection $branch: $verb: 1 approval, stale approvals dismissed, rejected reviews block, no direct pushes"
+
+  # The owner-only rule needs a user login in its push whitelist, and an
+  # organization owner is a team-based account, so an org repository keeps the
+  # old behaviour for everything outside the default branch instead of a rule
+  # that would silently whitelist nobody.
+  owner_login=$(json_field '.owner.login' "$repo_json")
+  owner_type=$(json_field '.owner.type' "$repo_json")
+  if [ "$owner_type" != User ] || [ "$owner_login" = null ]; then
+    say "warning: repository owner is not readable as a user account; branches outside agent/** were left unprotected"
+    return 0
+  fi
+  encoded=$(jq -rn --arg b "$FORGEJO_OTHER_BRANCHES_RULE" '$b | @uri')
+  body=$(jq -cn --argjson protect "$FORGEJO_OTHER_BRANCHES_PROTECT" --arg owner "$owner_login" \
+    '$protect + {push_whitelist_usernames: [$owner]}')
+  http=$(http_status "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded")
+  verb=created
+  if [ "$http" = 200 ]; then
+    request PATCH "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded" "$body"
+    verb=updated
+  else
+    body=$(jq -cn --argjson protect "$body" --arg rule "$FORGEJO_OTHER_BRANCHES_RULE" \
+      '$protect + {rule_name: $rule}')
+    request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$body"
+  fi
+  say "branch protection except agent/**: $verb: pushes only by $owner_login, 1 approval, stale approvals dismissed, rejected reviews block"
 }
 
 # --dry-run resolves no credentials: public reads shape the output, everything
@@ -257,6 +316,9 @@ dry_run_github() {
   print_request GET "$GITHUB_API/repos/$OWNER/$REPO/rulesets?per_page=100"
   print_request POST "$GITHUB_API/repos/$OWNER/$REPO/rulesets" "$GITHUB_RULESET"
   say "ruleset $RULESET_NAME: would create, or update in place when it already exists: 1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion"
+
+  print_request POST "$GITHUB_API/repos/$OWNER/$REPO/rulesets" "$GITHUB_AGENT_RULESET"
+  say "ruleset $AGENT_RULESET_NAME: would create, or update in place when it already exists: only the repository admin may create, update or delete branches outside agent/**"
 }
 
 dry_run_forgejo() {
@@ -287,6 +349,16 @@ dry_run_forgejo() {
   print_request GET "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded"
   print_request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$body"
   say "branch protection $branch: would create, or update in place when it already exists: 1 approval, stale approvals dismissed, rejected reviews block, no direct pushes"
+
+  # Without credentials the owner cannot be read; $OWNER is the owner's login
+  # for a personal repository, which is the shape this default is for.
+  body=$(jq -cn --argjson protect "$FORGEJO_OTHER_BRANCHES_PROTECT" --arg owner "$OWNER" \
+    --arg rule "$FORGEJO_OTHER_BRANCHES_RULE" \
+    '$protect + {push_whitelist_usernames: [$owner], rule_name: $rule}')
+  encoded=$(jq -rn --arg b "$FORGEJO_OTHER_BRANCHES_RULE" '$b | @uri')
+  print_request GET "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded"
+  print_request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$body"
+  say "branch protection except agent/**: would create, or update in place when it already exists: pushes only by $OWNER, 1 approval, stale approvals dismissed, rejected reviews block"
 }
 
 while [ $# -gt 0 ]; do

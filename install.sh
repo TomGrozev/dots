@@ -552,6 +552,10 @@ if [ "$AGENT_POD" != "true" ]; then
     # forge is the agents' PR command; it reads ~/.config/omp-agent, which only
     # a host has.
     link_entry "$DOTFILES_DIR/bin/forge" "$LOCAL_BIN/forge" "~/.local/bin/forge"
+    # git-adopt is the human's counterpart: git finds git-adopt on PATH, so
+    # `git adopt` takes an agent branch as his own before the upstream PR. It
+    # reads the same config and signs with the host's key, so host only.
+    link_entry "$DOTFILES_DIR/bin/git-adopt" "$LOCAL_BIN/git-adopt" "~/.local/bin/git-adopt"
   fi
 
   # Polar desktop scripts. The glob picks up new scripts without touching this

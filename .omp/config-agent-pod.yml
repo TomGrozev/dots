@@ -351,6 +351,34 @@ bash:
       approval: deny
     - match: "*gh api*/merge*"
       approval: deny
+    # --- Pushes naming agent/: the one write step a pod may take ---
+    # The agent pushes agent/<topic> and opens a PR; the human squash-merges it.
+    # That push runs without a prompt, which unattended means it must be allowed
+    # explicitly. Every other push is refused.
+    # Glob limits: bash.patterns spells policy with `*` globs and has no
+    # negation, and a deny outranks an allow wherever the rule sits, so a
+    # blanket "*git push*" deny would refuse agent branches too, and "a push
+    # naming some other branch" cannot be written as a glob at all. So this
+    # refuses every push that names no agent/ destination, and the rules
+    # repo-protect installs refuse the rest at the forge. One destination per
+    # push.
+    - match: "*git push*agent/*"
+      approval: allow
+    # `git -C repo push` and `git -c k=v push`, which the plain form misses.
+    - match: "*git -*push*agent/*"
+      approval: allow
+    - match: "git push"
+      approval: deny
+    - match: "*git push origin"
+      approval: deny
+    - match: "*git push -u origin"
+      approval: deny
+    - match: "*git push --set-upstream origin"
+      approval: deny
+    - match: "*git push*--all*"
+      approval: deny
+    - match: "*git push*--mirror*"
+      approval: deny
     # --- Fallback: everything else in the box just runs ---
     - match: "*"
       approval: allow

@@ -5,8 +5,16 @@
 # Agents never call gh or fj directly. This reads the repo's remote, decides
 # which forge holds it, and runs that forge's CLI with the same flags, so a
 # skill that says `forge pr create --title ... --body-file ...` reads the same
-# on a GitHub checkout and a Forgejo one. The PR head is always the current
-# branch; pushing it is the caller's job.
+# on a GitHub checkout and a Forgejo one.
+#
+# Every subcommand names the repository of --remote (default origin) explicitly:
+# gh gets -R, fj gets -R <remote>. Left to themselves both CLIs resolve the repo
+# from the working directory, and in a fork clone that resolves to the upstream
+# parent, so a fork's PRs would be opened on someone else's repo.
+#
+# Agents push only to branches named agent/<topic>, so the PR head (always the
+# current branch) must match. Pushing it is the caller's job. To work on an
+# existing PR branch, branch agent/<topic> from it and pass --base <branch>.
 #
 # Merging and approving are the human's sign-off in the web UI, so `merge` and
 # `approve` exist only to refuse.
@@ -21,9 +29,6 @@
 #
 # Usage: forge [--remote NAME] which
 #        forge [--remote NAME] pr <create|view|diff|comment|status|list> [args]
-#
-# Forgejo's fj resolves the repository from the working directory's remotes, so
-# on that forge --remote picks the forge, not the repository.
 
 set -euo pipefail
 
@@ -43,8 +48,10 @@ usage: forge [--remote <name>] which
        forge [--remote <name>] pr status [<number>]
        forge [--remote <name>] pr list
 
-Remote defaults to origin. The PR head is the current branch; pushing it is the
-caller's job. Merging is the human's sign-off, so this tool refuses it.
+Remote defaults to origin, and every subcommand acts on that remote's repo: in a
+fork clone that is the fork, never its upstream parent. The PR head is the
+current branch, which must be named agent/<topic>; pushing it is the caller's
+job. Merging is the human's sign-off, so this tool refuses it.
 EOF
 }
 
@@ -164,24 +171,21 @@ fi
 
 if [ "$forge" = github ]; then
   command -v gh >/dev/null 2>&1 || die "gh is required for GitHub PRs but was not found on PATH"
-  # gh picks the repository from the working directory, so a non-default
-  # --remote is translated into -R. With origin, gh's own fork handling stays
-  # in charge.
-  gh_repo=""
-  if [ "$remote" != origin ]; then
-    case $slug in
-    '' | */*/*) die "cannot read owner/repo from remote '$remote': $url" ;;
-    esac
-    gh_repo=$host/$slug
-  fi
-  gh_pr() {
-    if [ -n "$gh_repo" ]; then gh pr "$@" -R "$gh_repo"; else gh pr "$@"; fi
-  }
+  case $slug in
+  '' | */*/*) die "cannot read owner/repo from remote '$remote': $url" ;;
+  esac
+  # -R on every call: gh's own repo resolution reads the working directory and,
+  # in a fork clone, resolves to the upstream parent.
+  gh_repo=$host/$slug
+  gh_pr() { gh pr "$@" -R "$gh_repo"; }
 else
   command -v fj >/dev/null 2>&1 || die "fj is required for Forgejo PRs but was not found on PATH"
   # -H matters: without it fj guesses the host from the cwd's remotes and can
-  # land on github.com, where its calls come back 410 Gone.
-  fj_pr() { fj -H "$fj_host" pr "$@"; }
+  # land on github.com, where its calls come back 410 Gone. -R names the remote
+  # whose repo every subcommand acts on; without it fj reads that from the cwd's
+  # remotes and a fork clone resolves to the upstream parent. -R belongs to
+  # `pr`, so it goes before the subcommand.
+  fj_pr() { fj -H "$fj_host" pr -R "$remote" "$@"; }
   # fj pr view takes the number before the subcommand, so the number cannot
   # simply be appended.
   fj_view_diff() { fj_pr view "$@" diff; }
@@ -264,9 +268,16 @@ create)
   [ -r "$body" ] || die "cannot read body file $body"
   head=$(git symbolic-ref --quiet --short HEAD) ||
     die "HEAD is detached; check out the PR branch first"
+  case $head in
+  agent/*) ;;
+  *)
+    die "refusing to open a PR from '$head': agents push only to branches named agent/<topic>. To work on an existing branch, branch agent/<topic> from '$head' and pass --base '$head'"
+    ;;
+  esac
   if [ "$forge" = github ]; then
-    # gh defaults the head to the current branch and prints the PR URL.
-    gh_args=(--title "$title" --body-file "$body")
+    # gh defaults the head to the current branch and prints the PR URL. --head
+    # keeps it from pushing the branch or offering to fork the base repo.
+    gh_args=(--head "$head" --title "$title" --body-file "$body")
     if [ -n "$base" ]; then gh_args+=(--base "$base"); fi
     if [ "$draft" = 1 ]; then gh_args+=(--draft); fi
     gh_pr create "${gh_args[@]}"

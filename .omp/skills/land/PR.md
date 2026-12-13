@@ -10,7 +10,16 @@ Before opening the PR, offer one r3 round (hitl work, or afk work with a note th
 
 ## Branch and commit
 
-Take a branch named `feat/…`, `fix/…` or `chore/…`, cut from the current base. Commit on the branch as the agent's own identity; the sandbox config sets it. Never commit on the default branch.
+Take a branch named `agent/<topic>`, cut from the current base. That prefix is the only branch the agent pushes to: never the default branch, never a person's branch. `repo-protect` and the bash policy enforce it. Commit on the branch as the agent's own identity; the sandbox config sets it. Never commit on the default branch.
+
+To change an existing PR branch that someone else owns, branch from it and stack a PR on it:
+
+```sh
+git checkout -b agent/<topic> <their-branch>
+forge pr create --base <their-branch> --title ... --body-file ...
+```
+
+The base keeps their commits out of the diff. Their branch is never pushed to.
 
 Write each commit message as `COMMIT.md` § Message says. Every commit message ends with the trailer:
 

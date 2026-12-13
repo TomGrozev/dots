@@ -337,6 +337,20 @@ bash:
       approval: deny
     - match: "*gh api*/merge*"
       approval: deny
+    # --- Pushes that name an agent/ branch are the workflow's own step ---
+    # The agent branches agent/<topic> from the base it wants, pushes there and
+    # opens a PR, so that push must not need a prompt. Below, every other push
+    # still does.
+    # Glob limits: the rule can only see that the text names agent/ somewhere,
+    # not that agent/ is the sole destination, so a push naming agent/x and
+    # another branch in one command matches too; a bare `git push` (destination
+    # implied by the upstream) matches neither and falls through to the prompts.
+    # One destination per push keeps the allow honest.
+    - match: "*git push*agent/*"
+      approval: allow
+    # `git -C repo push` and `git -c k=v push`, which the plain form misses.
+    - match: "*git -*push*agent/*"
+      approval: allow
     - match: "*sudo *"
       approval: prompt
     - match: "*doas *"
