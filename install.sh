@@ -552,6 +552,27 @@ if [ "$AGENT_POD" != "true" ]; then
     # forge is the agents' PR command; it reads ~/.config/omp-agent, which only
     # a host has.
     link_entry "$DOTFILES_DIR/bin/forge" "$LOCAL_BIN/forge" "~/.local/bin/forge"
+    # forge push on GitHub replays the branch through the GitHub API
+    # (commit-headless), because commits made through the API are signed by
+    # GitHub while a bot's local git push cannot be verified. Upstream tags no
+    # releases, so the pin is a commit; the stamp next to the binary is what
+    # makes a re-run skip the rebuild. Go is only needed for this step.
+    CH_PIN=44d85fada8403b37ad39b9a49dbfd195bd4ec845
+    CH_STAMP="$LOCAL_BIN/.commit-headless.pin"
+    if [ -x "$LOCAL_BIN/commit-headless" ] && [ -f "$CH_STAMP" ] &&
+      [ "$(cat "$CH_STAMP" 2>/dev/null)" = "$CH_PIN" ] &&
+      "$LOCAL_BIN/commit-headless" version >/dev/null 2>&1; then
+      echo "  commit-headless already pinned at $CH_PIN"
+    elif ! command -v go >/dev/null 2>&1; then
+      echo "  WARNING: go not found; skipping commit-headless (forge push cannot reach GitHub without it)"
+    else
+      echo "  Installing commit-headless ($CH_PIN)..."
+      if GOBIN="$LOCAL_BIN" go install "github.com/DataDog/commit-headless@$CH_PIN"; then
+        printf '%s\n' "$CH_PIN" >"$CH_STAMP"
+      else
+        echo "  WARNING: go install commit-headless failed; forge push will refuse on GitHub"
+      fi
+    fi
     # git-adopt is the human's counterpart: git finds git-adopt on PATH, so
     # `git adopt` takes an agent branch as his own before the upstream PR. It
     # reads the same config and signs with the host's key, so host only.

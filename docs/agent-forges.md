@@ -79,6 +79,14 @@ An agent pushes only to a branch named `agent/<topic>`. It never pushes to the d
 
 The prefix is not decoration. It tells `git adopt`, and you reading `git branch`, which commits came from an agent and which branch is safe to rewrite.
 
+## Pushing an agent branch
+
+Agents publish with `forge push`, never with `git push`, and the difference is not cosmetic. On GitHub the repo's ruleset requires verified signatures, and a bot cannot sign: the GitHub App has no GPG key on the account a commit would verify against, so every commit a raw `git push` delivers shows as unverified and is rejected. GitHub signs commits created through its API itself, so `forge push` replays the branch through the API (`commit-headless`, pinned to a commit in `install.sh`) and the commits arrive verified under the bot's name. The replay rewrites the shas, so the tool resets the local branch onto what it pushed; the shas on the remote are the ones the PR shows.
+
+On Forgejo the agent has a real GPG signing key registered on its profile, so its local commits already verify, and `forge push` is a plain `git push --set-upstream`.
+
+Either way the branch must be named `agent/<topic>`, the tree must be clean, and HEAD must be on the branch. A new remote branch is cut from the fork point with the PR base (default: the remote's default branch, or `--base <branch>`); a remote branch holding commits the local branch lacks is refused rather than force-pushed, so a diverged branch becomes a fresh `agent/<topic>`.
+
 ## Working in a fork
 
 In a fork the agent opens its PR against the fork, never against upstream.

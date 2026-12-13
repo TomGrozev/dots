@@ -13,8 +13,15 @@
 # parent, so a fork's PRs would be opened on someone else's repo.
 #
 # Agents push only to branches named agent/<topic>, so the PR head (always the
-# current branch) must match. Pushing it is the caller's job. To work on an
-# existing PR branch, branch agent/<topic> from it and pass --base <branch>.
+# current branch) must match; `forge push` is how it gets there. On GitHub it
+# cannot be a raw git push: a local commit carries the agent's own key, the App
+# account has no verified key, and a bot cannot sign through git, so a ruleset
+# requiring verified signatures rejects it. `forge push` replays the commits
+# through GitHub's API instead (commit-headless), which signs them as
+# github.com; the shas change, and the tool resets the local branch to the
+# pushed one. On Forgejo the agent's own GPG key is the verified key, so there
+# it is a plain git push. To work on an existing PR branch, branch agent/<topic>
+# from it and pass --base <branch>.
 #
 # Merging and approving are the human's sign-off in the web UI, so `merge` and
 # `approve` exist only to refuse.
@@ -41,6 +48,7 @@ die() {
 usage() {
   cat >&2 <<'EOF'
 usage: forge [--remote <name>] which
+       forge [--remote <name>] push [--base <branch>]
        forge [--remote <name>] pr create --title <title> --body-file <file> [--base <branch>] [--draft]
        forge [--remote <name>] pr view [<number>]
        forge [--remote <name>] pr diff [<number>]
@@ -50,8 +58,13 @@ usage: forge [--remote <name>] which
 
 Remote defaults to origin, and every subcommand acts on that remote's repo: in a
 fork clone that is the fork, never its upstream parent. The PR head is the
-current branch, which must be named agent/<topic>; pushing it is the caller's
-job. Merging is the human's sign-off, so this tool refuses it.
+current branch, which must be named agent/<topic>. 'push' sends that branch from
+a clean tree: through the GitHub API on GitHub, where GitHub signs the commits
+(rulesets that require verified signatures reject a raw git push by a bot), and
+with git push --set-upstream on Forgejo. --base names the branch to cut a new
+remote branch from (default: the remote's default branch); it is ignored when
+the branch already exists there, and a diverged remote is refused rather than
+forced. Merging is the human's sign-off, so this tool refuses it.
 EOF
 }
 
@@ -200,6 +213,96 @@ case $cmd in
 which)
   [ $# -eq 0 ] || usage_die "'which' takes no arguments"
   printf '%s %s\n' "$forge" "$host"
+  exit 0
+  ;;
+push)
+  base=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+    --base)
+      need_value "$@"
+      base=$2
+      shift 2
+      ;;
+    --base=*)
+      base=${1#*=}
+      shift
+      ;;
+    -h | --help | help)
+      usage
+      exit 0
+      ;;
+    *) usage_die "unknown flag for 'push': $1" ;;
+    esac
+  done
+
+  head=$(git symbolic-ref --quiet --short HEAD) ||
+    die "HEAD is detached; check out the agent/<topic> branch first"
+  case $head in
+  agent/*) ;;
+  *)
+    die "refusing to push '$head': agents push only branches named agent/<topic>"
+    ;;
+  esac
+  [ -z "$(git status --porcelain)" ] ||
+    die "refusing to push '$head': the working tree has uncommitted changes; commit them first"
+
+  if [ "$forge" = forgejo ]; then
+    # Forgejo verifies the agent's own GPG key, which already signs local
+    # commits, so the plain push is verified there. -u records the upstream the
+    # PR branch needs.
+    git push -u "$remote" "$head" || die "git push to '$remote' failed"
+    printf 'pushed %s/%s %s\n' "$remote" "$head" "$(git rev-parse HEAD)"
+    exit 0
+  fi
+
+  # GitHub: a raw git push sends commits signed with the agent's key, which the
+  # App account does not have registered, so a ruleset requiring verified
+  # signatures rejects them (TomGrozev/dots, 2026-12-13). Commits created
+  # through the API are signed by GitHub itself, so commit-headless replays the
+  # branch that way. The shas change; --reset moves the local branch onto them.
+  command -v commit-headless >/dev/null 2>&1 ||
+    die "commit-headless is required to push on GitHub but was not found on PATH (install.sh installs it)"
+  token=$(gh-agent-token "$slug") ||
+    die "gh-agent-token failed; no GitHub App token to push with"
+
+  ch=(push -T "$slug" --branch "$head" --reset)
+  remote_head=$(git ls-remote --heads "$remote" "refs/heads/$head" | awk '{ print $1; exit }')
+  if [ -n "$remote_head" ]; then
+    # The remote commit has to be here to compare histories; the fetch also
+    # refreshes the tracking ref that --reset then uses. The refspec is spelled
+    # out because a bare `git fetch remote branch` may only write FETCH_HEAD.
+    git fetch --quiet "$remote" "+refs/heads/$head:refs/remotes/$remote/$head" >/dev/null 2>&1 || true
+    git cat-file -e "$remote_head^{commit}" 2>/dev/null ||
+      die "cannot fetch '$remote/$head' to compare history; run: git fetch $remote $head"
+    git merge-base --is-ancestor "$remote_head" HEAD ||
+      die "refusing to push '$head': '$remote/$head' holds commits HEAD does not, so the histories have diverged. Rebase onto '$remote/$head', or cut a new agent/<topic> branch; agents never force-push"
+  else
+    if [ -z "$base" ]; then
+      base=$(git symbolic-ref --quiet --short "refs/remotes/$remote/HEAD" 2>/dev/null || true)
+      base=${base#"$remote"/}
+    fi
+    if [ -z "$base" ]; then
+      base=$(git ls-remote --symref "$remote" HEAD 2>/dev/null |
+        awk '$1 == "ref:" && $3 == "HEAD" { sub("refs/heads/", "", $2); print $2; exit }')
+    fi
+    [ -n "$base" ] ||
+      die "cannot tell the default branch of '$remote'; pass --base <branch>"
+    base_ref=refs/remotes/$remote/$base
+    # Refresh the base: a stale ref would cut the new branch behind the base's
+    # latest commits.
+    git fetch --quiet "$remote" "+refs/heads/$base:refs/remotes/$remote/$base" >/dev/null 2>&1 || true
+    git rev-parse --verify --quiet "$base_ref^{commit}" >/dev/null ||
+      die "cannot fetch '$remote/$base' to branch from"
+    # The new remote branch must start at the fork point, not at HEAD, or the
+    # PR would carry every commit since the base.
+    base_sha=$(git merge-base HEAD "$base_ref") ||
+      die "no common ancestor between HEAD and '$remote/$base'"
+    ch+=(--create-branch --head-sha "$base_sha")
+  fi
+  pushed=$(HEADLESS_TOKEN="$token" commit-headless "${ch[@]}") ||
+    die "commit-headless push failed"
+  printf 'pushed %s/%s %s\n' "$remote" "$head" "$pushed"
   exit 0
   ;;
 pr) ;;

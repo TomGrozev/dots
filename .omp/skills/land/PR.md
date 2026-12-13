@@ -37,6 +37,8 @@ On an attended PR, accepted conventions are filed by `FILING.md` before the comm
 
 Opening the PR pushes the branch, which is publishing: it is covered by the ask rule in `.omp/AGENTS.md` § Ask before you act.
 
+Push it with `forge push` (`--base <branch>` when stacked on another branch), never `git push`. On GitHub `forge push` sends the commits through the API so GitHub signs them, which is what makes them verified; a raw `git push` from the agent is rejected by the verified-signature ruleset. The shas change, so read the branch you actually pushed.
+
 Open the PR with `forge pr create --title ... --body-file ...` and write the body in `skill://pr`'s shape; for an existing PR, replace its body with `forge pr view`/`comment` or the same `create` on its branch. Start with the card, then the reading order as a list of paths, then:
 
 - **Defaults**: each choice made without asking the user, one line each, 5 at most, with the alternative as a question. Collect them from the workers' `defaults`, plus `summary`, `issues` and `surface_additions` where one explains a default, and your own choices.
