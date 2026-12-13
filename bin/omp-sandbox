@@ -435,14 +435,26 @@ if [ -d "$home_dir/.local" ]; then
 fi
 
 # git pushes to git.theg.house as the agent account: its own SSH key, since the
-# human's SSH agent is unset below. ~/.ssh is masked, so the host key comes from
-# a known_hosts file beside the key; strict checking refuses any other host key.
+# human's SSH agent is unset below. The home is a tmpfs, so a generated
+# ~/.ssh/config is the only ssh config; GIT_SSH_COMMAND is avoided because the
+# safety net blocks every git network command while it is set. Strict checking
+# against the pinned known_hosts refuses any other host key.
 forgejo_agent=$home_dir/.config/forgejo-agent
 if [ -f "$forgejo_agent/ssh-key" ] && [ -f "$forgejo_agent/known_hosts" ]; then
+  ssh_config=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-ssh.XXXXXX") || {
+    warn "cannot create the sandbox ssh config"
+    exit 1
+  }
+  cleanup_paths+=("$ssh_config")
+  printf '%s\n' 'Host ssh.git.theg.house' \
+    '  IdentityFile /run/omp-sandbox-forgejo/ssh-key' \
+    '  IdentitiesOnly yes' \
+    '  UserKnownHostsFile /run/omp-sandbox-forgejo/known_hosts' \
+    '  StrictHostKeyChecking yes' >"$ssh_config"
   bwrap_args+=(
     --ro-bind "$forgejo_agent/ssh-key" /run/omp-sandbox-forgejo/ssh-key
     --ro-bind "$forgejo_agent/known_hosts" /run/omp-sandbox-forgejo/known_hosts
-    --setenv GIT_SSH_COMMAND "ssh -i /run/omp-sandbox-forgejo/ssh-key -o IdentitiesOnly=yes -o UserKnownHostsFile=/run/omp-sandbox-forgejo/known_hosts -o StrictHostKeyChecking=yes"
+    --ro-bind "$ssh_config" "$home_dir/.ssh/config"
   )
 fi
 
