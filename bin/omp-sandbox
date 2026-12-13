@@ -353,6 +353,11 @@ add_rw() { [ -e "$1" ] && bwrap_args+=(--bind "$1" "$1"); }
 
 add_ro /opt
 add_ro /sys
+# The user namespace maps only the caller's uid, so root-owned files show as
+# nobody, and ssh refuses any Include'd config not owned by root or the user
+# ("Bad owner or permissions"). The drop-ins (systemd's vsock proxy, Rex) are
+# host conveniences the agent's ssh does not need, so mask them.
+[ -d /etc/ssh/ssh_config.d ] && bwrap_args+=(--tmpfs /etc/ssh/ssh_config.d)
 
 # Workspace. ~/dots holds host-executed code (this wrapper and install.sh), so
 # it is read-only unless the caller opts in to developing the dotfiles from
