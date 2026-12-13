@@ -35,8 +35,8 @@ UNAME_ARCH="$(uname -m)"
 # into config.yml (same mechanism as the devcontainer bake below, different
 # overlay) and links .omp/APPEND_SYSTEM-agent-pod.md as the append-to-system-
 # prompt file omp auto-discovers. The pod's git identity, signing key, GitHub
-# token and co-author trailer are baked from the read-only
-# ~/.config/git-bot-identity/ secret rather than the human's key and remote.
+# token and co-author trailer are baked from the read-only ~/.config/omp-agent/
+# secret (the host's layout) rather than the human's key and remote.
 # Unset, or any value other than "true", keeps the full install below unchanged.
 AGENT_POD="${AGENT_POD:-false}"
 
@@ -68,31 +68,33 @@ link_entry() {
   echo "  Linked $label"
 }
 
-# Print one top-level string field of a JSON file (empty when absent). node is
-# the one interpreter the pod image is guaranteed to carry; python3 and jq are
-# not.
+# Print one string field of a JSON file by dotted path, e.g. github.user (empty
+# when absent). node is the one interpreter the pod image is guaranteed to
+# carry; python3 and jq are not.
 pod_json_value() {
   node -e '
     const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    const v = c[process.argv[2]];
+    const v = process.argv[2].split(".").reduce((o, k) => (o == null ? o : o[k]), c);
     process.stdout.write(typeof v === "string" ? v : "");
   ' "$1" "$2" 2>/dev/null || true
 }
 
 # Pods sign with the agent account's own key, not the human's, so bake plain
-# git config from the read-only files a secret mounts at
-# ~/.config/git-bot-identity/: config.json (token, name, email, optional
-# humanName/humanNoreply) and signing-key.asc (an armored passphrase-less
-# secret key). Nothing secret is copied into a config file: the credential
-# helper reads the token at call time, and the key is imported into the pod's
-# own keyring. GitHub only.
+# git config from the read-only files a secret mounts at ~/.config/omp-agent/,
+# the same layout as a host: config.json (github.user, github.email,
+# human.name, human.email), github/token, and github/signing-key.asc (an
+# armored passphrase-less secret key; a host keeps a gnupg dir instead). Nothing
+# secret is copied into a config file: the credential helper reads the token
+# file at call time, and the key is imported into the pod's own keyring.
+# GitHub only.
 bake_agent_pod_git() {
-  local creds_dir="$HOME/.config/git-bot-identity"
+  local creds_dir="$HOME/.config/omp-agent"
   local config_file="$creds_dir/config.json"
-  local signing_key="$creds_dir/signing-key.asc"
+  local token_file="$creds_dir/github/token"
+  local signing_key="$creds_dir/github/signing-key.asc"
   local wiring_dir="$HOME/.config/agent-git"
   local gnupg_home="${GNUPGHOME:-$HOME/.gnupg}"
-  local name email token human_name human_noreply q_name q_noreply fpr
+  local name email human_name human_noreply q_name q_noreply fpr
 
   if ! command -v node >/dev/null 2>&1; then
     echo "  WARNING: node not found; cannot read $config_file"
@@ -103,15 +105,14 @@ bake_agent_pod_git() {
     return 0
   fi
 
-  name=$(pod_json_value "$config_file" name)
-  email=$(pod_json_value "$config_file" email)
-  token=$(pod_json_value "$config_file" token)
+  name=$(pod_json_value "$config_file" github.user)
+  email=$(pod_json_value "$config_file" github.email)
   if [ -n "$name" ] && [ -n "$email" ]; then
     git config --global user.name "$name"
     git config --global user.email "$email"
     echo "  Git identity: $name <$email>"
   else
-    echo "  WARNING: $config_file has no name/email; user.name and user.email stay unset"
+    echo "  WARNING: $config_file has no github.user/github.email; user.name and user.email stay unset"
   fi
 
   if [ -r "$signing_key" ]; then
@@ -139,40 +140,36 @@ bake_agent_pod_git() {
 # Written by install.sh (AGENT_POD=true). Reads the token at call time so no
 # token is ever copied into gitconfig or an environment file.
 [ "\$1" = get ] || exit 0
-[ -r "$config_file" ] || exit 0
-exec node -e '
-  const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-  if (typeof c.token !== "string" || !c.token) process.exit(0);
-  process.stdout.write("username=x-access-token\npassword=" + c.token + "\n");
-' "$config_file"
+[ -s "$token_file" ] || exit 0
+printf 'username=x-access-token\npassword=%s\n' "\$(head -n1 "$token_file")"
 EOF
   chmod 700 "$wiring_dir/git-credential-github"
   git config --global credential.https://github.com.helper "!$wiring_dir/git-credential-github"
 
-  if [ -n "$token" ]; then
+  if [ -s "$token_file" ]; then
     if command -v gh >/dev/null 2>&1; then
       # gh stores the token in ~/.config/gh/hosts.yml, where the agent's own gh
       # calls (omp's bash tool) find it without an env var. gh refuses to log in
       # while GH_TOKEN or GITHUB_TOKEN is set (Kelos injects GITHUB_TOKEN from
       # the Workspace secret), so log in without them; at run time an injected
       # token still wins over hosts.yml.
-      if printf '%s\n' "$token" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --hostname github.com --with-token >/dev/null 2>&1; then
+      if head -n1 "$token_file" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --hostname github.com --with-token >/dev/null 2>&1; then
         echo "  gh: authenticated for GitHub"
       else
         echo "  WARNING: gh auth login failed; gh commands stay unauthenticated"
       fi
       if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
-        echo "  NOTE: GH_TOKEN/GITHUB_TOKEN is set; gh uses it ahead of the config.json token"
+        echo "  NOTE: GH_TOKEN/GITHUB_TOKEN is set; gh uses it ahead of $token_file"
       fi
     else
       echo "  WARNING: gh not found; skipping gh authentication"
     fi
   else
-    echo "  WARNING: $config_file has no token; git push and gh stay unauthenticated"
+    echo "  WARNING: $token_file is missing or empty; git push and gh stay unauthenticated"
   fi
 
-  human_name=$(pod_json_value "$config_file" humanName)
-  human_noreply=$(pod_json_value "$config_file" humanNoreply)
+  human_name=$(pod_json_value "$config_file" human.name)
+  human_noreply=$(pod_json_value "$config_file" human.email)
   if [ -n "$human_name" ] && [ -n "$human_noreply" ]; then
     # Single quotes cannot appear raw inside the hook's assignments; escape them
     # so an arbitrary name still yields valid shell.
@@ -195,7 +192,7 @@ EOF
     git config --global core.hooksPath "$wiring_dir/hooks"
     echo "  Co-author trailer: $human_name <$human_noreply>"
   else
-    echo "  No humanName/humanNoreply in $config_file; commits carry no co-author trailer"
+    echo "  No human.name/human.email in $config_file; commits carry no co-author trailer"
   fi
 }
 
