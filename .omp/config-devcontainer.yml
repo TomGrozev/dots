@@ -148,30 +148,9 @@ bash:
       approval: deny
     - match: ":(){*"
       approval: deny
-    # --- No merges, no default-branch pushes: that is the human's sign-off ---
+    # --- No merges: that is the human's sign-off ---
     # An agent commits as its own identity on a branch and opens a PR; the human
-    # squash-merges it in the web UI, and that merge is the approval. Restated here
-    # because bash.patterns replaces wholesale, so the base config's copy never
-    # applies in this layer, and the blanket allow below would otherwise run them.
-    # Glob limits carried over: a bare `git push` whose upstream is main/master,
-    # and `--all`/`--mirror`, name no destination; the `git -*` entries cover
-    # `git -C repo push`.
-    - match: "*git push*origin main*"
-      approval: deny
-    - match: "*git push*origin master*"
-      approval: deny
-    - match: "*git push*:main*"
-      approval: deny
-    - match: "*git push*:master*"
-      approval: deny
-    - match: "*git -*push*origin main*"
-      approval: deny
-    - match: "*git -*push*origin master*"
-      approval: deny
-    - match: "*git -*push*:main*"
-      approval: deny
-    - match: "*git -*push*:master*"
-      approval: deny
+    # squash-merges it in the web UI, and that merge is the approval.
     - match: "*gh pr merge*"
       approval: deny
     - match: "*fj pr merge*"
@@ -180,33 +159,23 @@ bash:
       approval: deny
     - match: "*gh pr review*--approve*"
       approval: deny
-    # --- Pushes naming agent/: the one write step a container may take ---
-    # The agent pushes agent/<topic> and opens a PR; the human squash-merges it.
-    # That push runs without a prompt, which unattended means it must be allowed
-    # explicitly. Every other push is refused.
-    # Glob limits: bash.patterns spells policy with `*` globs and has no
-    # negation, and a deny outranks an allow wherever the rule sits, so a
-    # blanket "*git push*" deny would refuse agent branches too, and "a push
-    # naming some other branch" cannot be written as a glob at all. So this
-    # refuses every push that names no agent/ destination, and the rules
-    # repo-protect installs refuse the rest at the forge. One destination per
-    # push.
-    - match: "*git push*agent/*"
-      approval: allow
-    # `git -C repo push` and `git -c k=v push`, which the plain form misses.
-    - match: "*git -*push*agent/*"
-      approval: allow
-    - match: "git push"
+    # --- Git push: the pre-push hook guards the destination ---
+    # A pre-push hook in the global core.hooksPath refuses every pushed remote ref
+    # but refs/heads/agent/*, and repo-protect applies the same rule at the forge.
+    # A glob cannot say "any ref except agent/*", so no rule here tries: a push
+    # falls through to the blanket allow at the end, which is what an unattended
+    # run needs. These rules close the ways around the hook. `--no-verify` skips
+    # it (the glob has no `git` prefix, so `git -C repo push --no-verify` matches
+    # too); `git -c core.hooksPath=...` and `git config core.hooksPath ...` move
+    # it; GIT_CONFIG_GLOBAL drops the global file that sets it. The list is the
+    # common bypasses, not every one of them.
+    - match: "*push*--no-verify*"
       approval: deny
-    - match: "*git push origin"
+    - match: "*git *core.hooksPath*"
       approval: deny
-    - match: "*git push -u origin"
+    - match: "*git *core.hookspath*"
       approval: deny
-    - match: "*git push --set-upstream origin"
-      approval: deny
-    - match: "*git push*--all*"
-      approval: deny
-    - match: "*git push*--mirror*"
+    - match: "*GIT_CONFIG_GLOBAL*"
       approval: deny
     # --- Fallback: everything else in the box just runs ---
     - match: "*"

@@ -1,6 +1,6 @@
 # PR
 
-PR means a pull request on GitHub or Forgejo. The agent pushes the branch with `git push -u origin agent/<topic>` and opens the PR with the forge's own CLI. Always name the repo: in a fork clone `gh` and `fj` otherwise resolve to the upstream parent.
+PR means a pull request on GitHub or Forgejo. The branch and the commit are `COMMIT.md`'s; this file is the push and the PR. The agent pushes the branch with `git push -u origin agent/<topic>` and opens the PR with the forge's own CLI. Always name the repo: in a fork clone `gh` and `fj` otherwise resolve to the upstream parent.
 
 GitHub:
 
@@ -18,42 +18,17 @@ fj -H <forgejo host> pr -R origin create --head agent/<topic> --body-file ... <t
 
 `-R origin` names the remote whose repo the PR targets, and `-H <host>` keeps fj off github.com. The title is positional; `--base <branch>` stacks, and a draft is a `WIP: ` title prefix. Read with `fj -H <host> pr -R origin view [<n>]` (append `diff` for the patch), `status [<n>]`, and `search` for the list.
 
-The agent never merges, never pushes to the default branch, and never approves a review. The PR waits for the user, who reviews it and squash-merges it in the web UI. That merge is his sign-off. Note: on a private GitHub repo there is no server-side branch protection (GitHub Free), so the rules here are the only guard.
+The agent never merges and never approves a review. The PR waits for the user, who reviews it and squash-merges it in the web UI. That merge is his sign-off. Note: on a private GitHub repo there is no server-side branch protection (GitHub Free), so the pre-push hook in the agent environment and the merge denies in its bash policy are the guard.
 
 ## Optional r3 pre-review
 
 Before opening the PR, offer one r3 round (hitl work, or afk work with a note that spans several files): dispatch a `sonic` worker for the diff. It publishes the diff artifact, runs `r3 publish` and returns the URL. Its result auto-delivers, so end the turn instead of polling. You write the card, notes and threads, never the diff content; the text is public, so gate it with `skill://writing-prose`. A thread opens with its choice: the choice or question, one line; what the code does now, one sentence; what the other option would cost, one line. Revise until the user archives the artifact. **Done when** the round is archived or declined.
 
-## Branch and commit
-
-Take a branch named `agent/<topic>`, cut from the current base. That prefix is the only branch the agent pushes to: never the default branch, never a person's branch. `repo-protect` and the bash policy enforce it. Commit on the branch as the agent's own identity; the sandbox config sets it. Never commit on the default branch.
-
-To change an existing PR branch that someone else owns, branch from it and stack a PR on it:
-
-```sh
-git checkout -b agent/<topic> <their-branch>
-gh pr create -R <owner>/<repo> --head agent/<topic> --base <their-branch> --title ... --body-file ...
-```
-
-Use the Forgejo command above when the repo lives there. The base keeps their commits out of the diff. Their branch is never pushed to.
-
-Write each commit message as `COMMIT.md` § Message says. Every commit message ends with the trailer:
-
-```
-Co-authored-by: Tom Grozev <1491414+TomGrozev@users.noreply.github.com>
-```
-
-An `implement-spec` hand-off carries one extra commit: what the final self-review and checks fixed.
-
-On an attended PR, accepted conventions are filed by `FILING.md` before the commit.
-
-**Done when** the branch holds the checked code.
-
 ## Publish
 
 Opening the PR pushes the branch, which is publishing: it is covered by the ask rule in `.omp/AGENTS.md` § Ask before you act.
 
-Push it with `git push -u origin agent/<topic>`, never to the default branch or a person's branch, and one branch per push. Commits are signed with the agent's own GPG key on both forges, so they arrive verified; nothing is rewritten. If the remote branch holds commits the local branch lacks, the push is rejected: cut a new `agent/<topic>` branch, never force.
+Push it with `git push -u origin agent/<topic>`, one branch per push. Commits are signed with the agent's own GPG key on both forges, so they arrive verified; nothing is rewritten. If the remote branch holds commits the local branch lacks, the push is rejected: cut a new `agent/<topic>` branch, never force.
 
 Open the PR with the command above and write the body in `skill://pr`'s shape; for an existing PR, put the same text in a comment (`gh pr comment -R <owner>/<repo> --body-file ...` or `fj -H <host> pr -R origin comment --body-file ...`). Start with the card, then the reading order as a list of paths, then:
 

@@ -444,26 +444,12 @@ if [ -d "$home_dir/.local" ]; then
   done
 fi
 
-# git pushes to the Forgejo host as the agent account: its own SSH key, since
-# the human's SSH agent is unset below. The home is a tmpfs, so a generated
-# ~/.ssh/config is the only ssh config; GIT_SSH_COMMAND is avoided because the
-# safety net blocks every git network command while it is set. Strict checking
-# against the pinned known_hosts refuses any other host key.
+# git pushes to the Forgejo host as the agent account: bin/agent-git-wiring
+# writes the ssh config with the agent's key and the instance's pinned
+# known_hosts, bound below at ~/.ssh/config. The human's SSH agent is unset, and
+# GIT_SSH_COMMAND is avoided because the safety net blocks every git network
+# command while it is set.
 forgejo_agent=$agent_config/forgejo
-if [ -n "$fj_ssh_host" ] && [ -f "$forgejo_agent/ssh-key" ] &&
-  [ -f "$forgejo_agent/known_hosts" ]; then
-  ssh_config=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-ssh.XXXXXX") || {
-    warn "cannot create the sandbox ssh config"
-    exit 1
-  }
-  cleanup_paths+=("$ssh_config")
-  printf '%s\n' "Host $fj_ssh_host" \
-    "  IdentityFile $agent_ro/forgejo/ssh-key" \
-    '  IdentitiesOnly yes' \
-    "  UserKnownHostsFile $agent_ro/forgejo/known_hosts" \
-    '  StrictHostKeyChecking yes' >"$ssh_config"
-  bwrap_args+=(--ro-bind "$ssh_config" "$home_dir/.ssh/config")
-fi
 
 # Both forges' credentials, bound read-only at one fixed path: git's GitHub
 # credential helper and the gh shim read github/token there, the Forgejo ssh
@@ -494,60 +480,46 @@ first_secret_key() {
   printf '%s\n' "$colons" | awk -F: '/^fpr:/ { print $10; exit }'
 }
 
-# Copy an agent keyring into a writable temp dir bound at a fixed path, so gpg
-# can start its own agent there while the host keyring stays untouched. Writes
-# the wrapper git's gpg program points at and records its in-sandbox path in
-# staged_gpg_wrapper. Called in this shell, never in a subshell: it appends to
-# bwrap_args and cleanup_paths.
-stage_agent_keyring() {
-  local label=$1 src=$2 target=$3 wrapper=$4 dir real_gpg
-  dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gpg.XXXXXX") || {
-    warn "cannot create the $label GPG home"
+# One keyring holds both agent keys and one wrapper pins GNUPGHOME for both, so
+# each forge's section names its own key by fingerprint rather than relying on a
+# per-forge wrapper. gpg must be able to write next to the keyrings, so they are
+# copied into a private temp dir: the human's keyring stays untouched and is
+# never mounted.
+gpg_home=""
+gh_key=$gh_signing_key
+[ -n "$gh_key" ] || gh_key=$(first_secret_key "$agent_config/github/gnupg")
+if [ -n "$gh_key" ] && [ ! -d "$agent_config/github/gnupg" ]; then
+  gh_key=""
+  warn "no GPG keyring at $agent_config/github/gnupg; GitHub commits stay unsigned"
+fi
+fj_key=$(first_secret_key "$forgejo_agent/gnupg")
+if [ -d "$agent_config/github/gnupg" ] || [ -d "$forgejo_agent/gnupg" ]; then
+  gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gnupg.XXXXXX") || {
+    warn "cannot create the sandbox GPG home"
     exit 1
   }
-  cleanup_paths+=("$dir")
-  chmod 700 "$dir"
-  cp -a "$src/." "$dir/" || {
-    warn "cannot copy the $label GPG keyring"
-    exit 1
-  }
-  bwrap_args+=(--bind "$dir" "$target")
-  # GNUPGHOME is unset inside (see below), so the wrapper pins it instead.
+  cleanup_paths+=("$gpg_home")
+  chmod 700 "$gpg_home"
+  if [ -d "$agent_config/github/gnupg" ]; then
+    cp -a "$agent_config/github/gnupg/." "$gpg_home/" || {
+      warn "cannot copy the GitHub GPG keyring"
+      exit 1
+    }
+  fi
+  # Import the second keyring rather than copying it: a second cp -a would
+  # overwrite pubring.kbx and leave only one key.
+  if [ -d "$forgejo_agent/gnupg" ] && command -v gpg >/dev/null 2>&1; then
+    GNUPGHOME=$forgejo_agent/gnupg gpg --batch --armor --export-secret-keys 2>/dev/null |
+      GNUPGHOME=$gpg_home gpg --batch --import 2>/dev/null || true
+  fi
+  # GNUPGHOME is unset inside (see below), so a wrapper pins it instead.
   real_gpg=$(command -v gpg) || real_gpg=/usr/bin/gpg
   printf '%s\n' '#!/bin/sh' \
-    'exec env GNUPGHOME='"$target"' '"$real_gpg"' "$@"' \
-    >"$shim_dir/$wrapper"
-  chmod 755 "$shim_dir/$wrapper"
-  staged_gpg_wrapper=/run/omp-sandbox-bin/$wrapper
-}
-
-# The git identity for one agent account: its name and email, then its signing
-# key and the wrapper that reaches the staged keyring. With no key it clears
-# signing, so nothing reaches for the human's key.
-agent_identity() {
-  local user=$1 email=$2 key=$3 gpg_wrapper=$4
-  printf '%s\n' \
-    '[user]' \
-    "	name = $user" \
-    "	email = $email"
-  if [ -n "$key" ]; then
-    printf '%s\n' \
-      "	signingkey = $key" \
-      '[commit]' \
-      '	gpgsign = true' \
-      '[tag]' \
-      '	gpgSign = true' \
-      '[gpg]' \
-      "	program = $gpg_wrapper"
-  else
-    printf '%s\n' \
-      '	signingkey =' \
-      '[commit]' \
-      '	gpgsign = false' \
-      '[tag]' \
-      '	gpgSign = false'
-  fi
-}
+    'exec env GNUPGHOME=/run/omp-agent-gnupg '"$real_gpg"' "$@"' \
+    >"$shim_dir/gpg-omp-agent"
+  chmod 755 "$shim_dir/gpg-omp-agent"
+  bwrap_args+=(--bind "$gpg_home" /run/omp-agent-gnupg)
+fi
 
 # GitHub's agent account: the identity, plus its own keyring when one is
 # configured. The account name and email are the commit attribution (the
@@ -560,45 +532,44 @@ elif [ -z "$gh_email" ]; then
   gh_email=$gh_user@invalid
   warn "no github.email in $agent_config/config.json; commits use $gh_email"
 fi
-gh_key=$gh_signing_key
-[ -n "$gh_key" ] || gh_key=$(first_secret_key "$agent_config/github/gnupg")
-gh_gpg_wrapper=""
-if [ -n "$gh_key" ]; then
-  if [ -d "$agent_config/github/gnupg" ]; then
-    stage_agent_keyring GitHub "$agent_config/github/gnupg" \
-      /run/omp-agent-gnupg-github gpg-github
-    gh_gpg_wrapper=$staged_gpg_wrapper
-  else
-    gh_key=""
-    warn "no GPG keyring at $agent_config/github/gnupg; GitHub commits stay unsigned"
-  fi
-fi
-
-# Forgejo's agent account, signing from a copy of its keyring.
-fj_key=$(first_secret_key "$forgejo_agent/gnupg")
-gitconfig_fj=""
 if [ -n "$fj_user" ] && [ -z "$fj_email" ]; then
   fj_email=$fj_user@invalid
   warn "no Forgejo agent email in $agent_config/config.json; commits there use $fj_email"
 fi
-if [ -n "$fj_user" ]; then
-  fj_gpg_wrapper=""
-  if [ -n "$fj_key" ]; then
-    stage_agent_keyring Forgejo "$forgejo_agent/gnupg" \
-      /run/omp-agent-gnupg-forgejo gpg-forgejo
-    fj_gpg_wrapper=$staged_gpg_wrapper
-  fi
-  gitconfig_fj=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-gitconfig-fj.XXXXXX") || {
-    warn "cannot create the sandbox Forgejo git config"
-    exit 1
-  }
-  cleanup_paths+=("$gitconfig_fj")
-  {
-    printf '%s\n' \
-      '# Generated by bin/omp-sandbox for this launch: the Forgejo agent account.' \
-      "# Included only for repositories whose remote is on $fj_host."
-    agent_identity "$fj_user" "$fj_email" "$fj_key" "$fj_gpg_wrapper"
-  } >"$gitconfig_fj"
+
+# Both forges' identities, signing keys and hooks come from the shared
+# generator. It writes files for a home git can be pointed at; here they land in
+# a temp dir bound read-only at /run/omp-agent-git, so the paths inside the
+# generated files name that fixed location rather than the host's temp path.
+agent_wiring=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-git.XXXXXX") || {
+  warn "cannot create the sandbox git wiring dir"
+  exit 1
+}
+cleanup_paths+=("$agent_wiring")
+wiring_ro=/run/omp-agent-git
+wiring_args=(
+  --creds "$agent_ro"
+  --creds-source "$agent_config"
+  --out "$agent_wiring"
+  --visible "$wiring_ro"
+  --github-name "$gh_user"
+  --github-email "$gh_email"
+)
+[ -n "$gh_key" ] && wiring_args+=(--github-key "$gh_key")
+[ -n "$gpg_home" ] && wiring_args+=(--gpg-program /run/omp-sandbox-bin/gpg-omp-agent)
+if [ -n "$fj_user" ] && [ -n "$fj_host" ]; then
+  wiring_args+=(--forgejo-host "$fj_host" --forgejo-user "$fj_user")
+  [ -n "$fj_ssh_host" ] && wiring_args+=(--forgejo-ssh-host "$fj_ssh_host")
+  [ -n "$fj_email" ] && wiring_args+=(--forgejo-email "$fj_email")
+  [ -n "$fj_key" ] && wiring_args+=(--forgejo-key "$fj_key")
+fi
+"$(dirname "$script_path")/agent-git-wiring" "${wiring_args[@]}" || {
+  warn "cannot generate the agent git wiring"
+  exit 1
+}
+bwrap_args+=(--ro-bind "$agent_wiring" "$wiring_ro")
+if [ -f "$agent_wiring/ssh-config" ]; then
+  bwrap_args+=(--ro-bind "$agent_wiring/ssh-config" "$home_dir/.ssh/config")
 fi
 
 gitconfig=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-gitconfig.XXXXXX") || {
@@ -623,73 +594,37 @@ cleanup_paths+=("$gitconfig")
       "[url \"http://github.com/$gh_owner/\"]" \
       "	insteadOf = http://github.com/$gh_owner/"
   fi
+  # Only what is sandbox-specific lives here: the human's ~/.gitconfig for the
+  # tooling (aliases, delta, editor). The agent identities, signing keys,
+  # credential helper and hooks are the included wiring file.
   printf '%s\n' \
     '[include]' \
-    '	path = ~/.gitconfig'
-  agent_identity "$gh_user" "$gh_email" "$gh_key" "$gh_gpg_wrapper"
-  printf '%s\n' \
-    '[url "https://github.com/"]' \
-    '	insteadOf = git@github.com:' \
-    '	insteadOf = ssh://git@github.com/' \
-    '[credential "https://github.com"]' \
-    '	helper =' \
-    '	helper = /run/omp-sandbox-bin/git-credential-omp-agent'
-  # A single glob cannot cover both https://host/path and the scp-like
-  # git@host:path, and ** only spans components as **/ or /**, so list the
-  # forms Forgejo hands out.
-  if [ -n "$gitconfig_fj" ] && [ -n "$fj_host" ] && [ -n "$fj_ssh_host" ]; then
-    for fj_url in \
-      "https://$fj_host/**" \
-      "http://$fj_host/**" \
-      "ssh://git@$fj_ssh_host/**" \
-      "git@$fj_ssh_host:*/*" \
-      "git@$fj_ssh_host:*"; do
-      printf '[includeIf "hasconfig:remote.*.url:%s"]\n\tpath = /run/omp-sandbox-gitconfig-fj\n' "$fj_url"
-    done
-  fi
+    '	path = ~/.gitconfig' \
+    '[include]' \
+    "	path = $wiring_ro/gitconfig"
 } >"$gitconfig"
-
-# GitHub's static agent token: the credential helper and the gh shim read it at
-# call time, so the sandbox environment carries no token of its own.
-gh_token_file=$agent_ro/github/token
-if [ -r "$agent_config/github/token" ]; then
-  printf '%s\n' \
-    '#!/bin/sh' \
-    '# git credential helper for github.com: the agent account token, read at' \
-    '# call time from the read-only agent config.' \
-    'case ${1:-} in' \
-    'get)' \
-    "  [ -r $gh_token_file ] || exit 0" \
-    "  token=\$(cat $gh_token_file) || exit 0" \
-    "  printf 'username=x-access-token\\npassword=%s\\n' \"\$token\"" \
-    '  ;;' \
-    'esac' >"$shim_dir/git-credential-omp-agent"
-  chmod 755 "$shim_dir/git-credential-omp-agent"
-  real_gh=$(command -v gh 2>/dev/null) || real_gh=""
-  if [ -n "$real_gh" ]; then
-    printf '%s\n' \
-      '#!/bin/sh' \
-      '# gh as the agent account: supply its token only when the caller has' \
-      '# none, so a GH_TOKEN in the agent shell still wins.' \
-      'if [ -z "${GH_TOKEN:-}" ] && [ -r '"$gh_token_file"' ]; then' \
-      '  GH_TOKEN=$(cat '"$gh_token_file"') || exit 0' \
-      '  export GH_TOKEN' \
-      'fi' \
-      "exec $real_gh \"\$@\"" >"$shim_dir/gh"
-    chmod 755 "$shim_dir/gh"
-  fi
-else
-  warn "no GitHub token at $agent_config/github/token; git push and gh stay unauthenticated"
-fi
-
-# Git reads the generated config through GIT_CONFIG_GLOBAL, since its usual
-# ~/.gitconfig would be the tmpfs home.
 bwrap_args+=(
   --ro-bind "$gitconfig" /run/omp-sandbox-gitconfig
   --setenv GIT_CONFIG_GLOBAL /run/omp-sandbox-gitconfig
 )
-if [ -n "$gitconfig_fj" ]; then
-  bwrap_args+=(--ro-bind "$gitconfig_fj" /run/omp-sandbox-gitconfig-fj)
+
+# gh as the agent account. gh reads ~/.config/gh otherwise, which the sandbox
+# does not carry, and the wiring's credential helper covers git alone; the shim
+# supplies the token only when the caller has none, so a GH_TOKEN in the agent
+# shell still wins.
+gh_token_file=$agent_ro/github/token
+real_gh=$(command -v gh 2>/dev/null) || real_gh=""
+if [ -r "$agent_config/github/token" ] && [ -n "$real_gh" ]; then
+  printf '%s\n' \
+    '#!/bin/sh' \
+    '# gh as the agent account: supply its token only when the caller has' \
+    '# none, so a GH_TOKEN in the agent shell still wins.' \
+    'if [ -z "${GH_TOKEN:-}" ] && [ -r '"$gh_token_file"' ]; then' \
+    '  GH_TOKEN=$(cat '"$gh_token_file"') || exit 0' \
+    '  export GH_TOKEN' \
+    'fi' \
+    "exec $real_gh \"\$@\"" >"$shim_dir/gh"
+  chmod 755 "$shim_dir/gh"
 fi
 
 # oh-my-zsh, with its powerlevel10k theme and the plugins under custom/, is the

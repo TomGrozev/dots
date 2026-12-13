@@ -140,7 +140,7 @@ flowchart TD
 </table>
 <table>
   <tr><th>Option</th><th>Reads</th><th>What happens</th></tr>
-  <tr><td>PR</td><td><code>PR.md</code>, with <code>COMMIT.md</code> for the message rules</td><td>A branch, agent commits as its own identity with the Co-authored-by trailer, and the PR body carrying the card, notes and defaults and <code>Closes #N</code>. I review and squash-merge in the web UI. The ticket goes <code>in-review (#n)</code>, and <code>done</code> only at merge. On an <code>implement-spec</code> hand-off: one publish ask, then this path, with fixes from the self-review and checks in one extra commit</td></tr>
+  <tr><td>PR</td><td><code>COMMIT.md</code> for the branch and commit rules, then <code>PR.md</code></td><td>A branch, agent commits as its own identity with the Co-authored-by trailer, and the PR body carrying the card, notes and defaults and <code>Closes #N</code>. I review and squash-merge in the web UI. The ticket goes <code>in-review (#n)</code>, and <code>done</code> only at merge. On an <code>implement-spec</code> hand-off: one publish ask, then this path, with fixes from the self-review and checks in one extra commit</td></tr>
   <tr><td>leave it</td><td>nothing more</td><td>The work stays uncommitted</td></tr>
 </table>
 <p>After the last open ticket of a spec lands, <code>land</code> suggests <code>retro</code> in that session, and <code>calibrate</code> when the last log row is at least 30 days old and 3 specs have closed since. It does this only when the repo is onboarded, not a fork, and not unattended. <code>onboard</code> offers the calibrate baseline.</p>

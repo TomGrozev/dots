@@ -45,9 +45,9 @@ Where notes go:
 
 **Ask how to land**. One `ask`: the recommendation in plain words first, then only the options the situation allows, for example, for an afk change, "I'd open a PR: PR, or leave it?". The publish question follows AGENTS.md § Ask before you act: opening a PR pushes a branch, so it is publishing. **Done when** one option is chosen.
 
-Read the file for the chosen option and follow only it.
+Read the file for the chosen option and follow only it; the PR option also reads `COMMIT.md`.
 
-- **PR**: `PR.md`. The default landing for every change, hitl or afk. The agent commits on a branch as its own identity and opens the PR; the user reviews and squash-merges.
+- **PR**: `PR.md` for the push and the PR, `COMMIT.md` for the branch and the message. The default landing for every change, hitl or afk. The agent commits on a branch as its own identity and opens the PR; the user reviews and squash-merges.
 - **leave it**: no file. The work stays uncommitted; report the card and `Left uncommitted`.
 
 Afk work also ends in a PR or leave it; the PR is the default. An open PR made by someone else, or an unattended run, asks nothing and goes to `PR.md`, which carries the card and notes and surfaces the URL.
