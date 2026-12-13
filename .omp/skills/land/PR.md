@@ -1,6 +1,22 @@
 # PR
 
-PR means a pull request on GitHub or Forgejo. Agents open, view and comment on PRs with `bin/forge pr ...` (`forge` on PATH); it picks `gh` or `fj` from the repo's `origin` remote, so never call `gh` or `fj` directly. Subcommands: `create --title --body-file [--base] [--draft]`, `view`, `diff`, `comment`, `status`, `list`, `which`.
+PR means a pull request on GitHub or Forgejo. The agent pushes the branch with `git push -u origin agent/<topic>` and opens the PR with the forge's own CLI. Always name the repo: in a fork clone `gh` and `fj` otherwise resolve to the upstream parent.
+
+GitHub:
+
+```sh
+gh pr create -R <owner>/<repo> --head agent/<topic> --title ... --body-file ...
+```
+
+Use `-R <owner>/<repo>` on every call (`gh pr view`, `diff`, `comment --body-file`, `checks`, `list`), and add `--base <branch>` when stacked and `--draft` for a draft.
+
+Forgejo:
+
+```sh
+fj -H <forgejo host> pr -R origin create --head agent/<topic> --body-file ... <title>
+```
+
+`-R origin` names the remote whose repo the PR targets, and `-H <host>` keeps fj off github.com. The title is positional; `--base <branch>` stacks, and a draft is a `WIP: ` title prefix. Read with `fj -H <host> pr -R origin view [<n>]` (append `diff` for the patch), `status [<n>]`, and `search` for the list.
 
 The agent never merges, never pushes to the default branch, and never approves a review. The PR waits for the user, who reviews it and squash-merges it in the web UI. That merge is his sign-off. Note: on a private GitHub repo there is no server-side branch protection (GitHub Free), so the rules here are the only guard.
 
@@ -16,10 +32,10 @@ To change an existing PR branch that someone else owns, branch from it and stack
 
 ```sh
 git checkout -b agent/<topic> <their-branch>
-forge pr create --base <their-branch> --title ... --body-file ...
+gh pr create -R <owner>/<repo> --head agent/<topic> --base <their-branch> --title ... --body-file ...
 ```
 
-The base keeps their commits out of the diff. Their branch is never pushed to.
+Use the Forgejo command above when the repo lives there. The base keeps their commits out of the diff. Their branch is never pushed to.
 
 Write each commit message as `COMMIT.md` § Message says. Every commit message ends with the trailer:
 
@@ -37,9 +53,9 @@ On an attended PR, accepted conventions are filed by `FILING.md` before the comm
 
 Opening the PR pushes the branch, which is publishing: it is covered by the ask rule in `.omp/AGENTS.md` § Ask before you act.
 
-Push it with `forge push` (`--base <branch>` when stacked on another branch), never `git push`. On GitHub `forge push` sends the commits through the API so GitHub signs them, which is what makes them verified; a raw `git push` from the agent is rejected by the verified-signature ruleset. The shas change, so read the branch you actually pushed.
+Push it with `git push -u origin agent/<topic>`, never to the default branch or a person's branch, and one branch per push. Commits are signed with the agent's own GPG key on both forges, so they arrive verified; nothing is rewritten. If the remote branch holds commits the local branch lacks, the push is rejected: cut a new `agent/<topic>` branch, never force.
 
-Open the PR with `forge pr create --title ... --body-file ...` and write the body in `skill://pr`'s shape; for an existing PR, replace its body with `forge pr view`/`comment` or the same `create` on its branch. Start with the card, then the reading order as a list of paths, then:
+Open the PR with the command above and write the body in `skill://pr`'s shape; for an existing PR, put the same text in a comment (`gh pr comment -R <owner>/<repo> --body-file ...` or `fj -H <host> pr -R origin comment --body-file ...`). Start with the card, then the reading order as a list of paths, then:
 
 - **Defaults**: each choice made without asking the user, one line each, 5 at most, with the alternative as a question. Collect them from the workers' `defaults`, plus `summary`, `issues` and `surface_additions` where one explains a default, and your own choices.
 
@@ -49,7 +65,7 @@ A See it run result (screenshot, recording, or real command output) goes in the 
 
 When the **Pages** rule calls for a page, build it and show it inline in chat; the PR body stays text.
 
-Line-level review comments have no forge-neutral command. On GitHub use `gh api`; on Forgejo use the Forgejo API with the token in fj's `keys.json`. When that is not worth it, put the note in a PR comment (`forge pr comment`) citing the file and line.
+Line-level review comments have no common command. On GitHub use `gh api`; on Forgejo use the Forgejo API with the token in fj's `keys.json`. When that is not worth it, put the note in a PR comment citing the file and line.
 
 **Done when** the PR carries the card, notes and defaults, and its URL is in hand.
 

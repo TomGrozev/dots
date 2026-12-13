@@ -337,6 +337,8 @@ bash:
       approval: deny
     - match: "*gh api*/merge*"
       approval: deny
+    - match: "*gh pr review*--approve*"
+      approval: deny
     # --- Pushes that name an agent/ branch are the workflow's own step ---
     # The agent branches agent/<topic> from the base it wants, pushes there and
     # opens a PR, so that push must not need a prompt. Below, every other push
@@ -350,11 +352,6 @@ bash:
       approval: allow
     # `git -C repo push` and `git -c k=v push`, which the plain form misses.
     - match: "*git -*push*agent/*"
-      approval: allow
-    # On GitHub a raw git push makes unverified commits (a bot cannot sign, and
-    # the ruleset requires verified signatures), so agents push with forge push:
-    # it goes through the API, which GitHub signs.
-    - match: "*forge push*"
       approval: allow
     - match: "*sudo *"
       approval: prompt

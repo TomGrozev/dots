@@ -549,44 +549,6 @@ if [ "$AGENT_POD" != "true" ]; then
     # repo-protect sets a repo's merge rules; the human runs it with his own
     # forge credentials, so it belongs on the host like dots-update.
     link_entry "$DOTFILES_DIR/bin/repo-protect" "$LOCAL_BIN/repo-protect" "~/.local/bin/repo-protect"
-    # forge is the agents' PR command; it reads ~/.config/omp-agent, which only
-    # a host has.
-    link_entry "$DOTFILES_DIR/bin/forge" "$LOCAL_BIN/forge" "~/.local/bin/forge"
-    # forge push on GitHub replays the branch through the GitHub API
-    # (commit-headless), because commits made through the API are signed by
-    # GitHub while a bot's local git push cannot be verified. Upstream ships
-    # its binaries only inside the GitHub Action's tag, so the pin is that
-    # tag's commit plus each binary's sha256; the stamp skips a re-download.
-    CH_VERSION=3.4.1
-    CH_COMMIT=d6afabfd690ea1dbdd7d368acbefd71304928699
-    CH_STAMP="$LOCAL_BIN/.commit-headless.pin"
-    case "$(uname -m)" in
-    x86_64) CH_ARCH=amd64 CH_SHA=554dd52f3f6c6b4fff7b3c87c8be64635bec58888aef5eb52897bc0cada51a7b ;;
-    aarch64 | arm64) CH_ARCH=arm64 CH_SHA=3d0c48ff0cf24767f53d690cc354e2741282e471ff1ba48b4f986ca228d30a87 ;;
-    *) CH_ARCH="" ;;
-    esac
-    if [ -x "$LOCAL_BIN/commit-headless" ] && [ "$(cat "$CH_STAMP" 2>/dev/null)" = "$CH_SHA" ]; then
-      echo "  commit-headless $CH_VERSION already installed"
-    elif [ -z "$CH_ARCH" ] || [ "$(uname -s)" != Linux ]; then
-      echo "  WARNING: no commit-headless build for $(uname -sm); forge push cannot reach GitHub"
-    else
-      echo "  Installing commit-headless $CH_VERSION ($CH_ARCH)..."
-      ch_tmp="$LOCAL_BIN/.commit-headless.tmp"
-      if curl -fsSL -o "$ch_tmp" \
-        "https://raw.githubusercontent.com/DataDog/commit-headless/$CH_COMMIT/dist/commit-headless-linux-$CH_ARCH" &&
-        [ "$(sha256sum "$ch_tmp" | awk '{print $1}')" = "$CH_SHA" ]; then
-        chmod 755 "$ch_tmp"
-        mv "$ch_tmp" "$LOCAL_BIN/commit-headless"
-        printf '%s\n' "$CH_SHA" >"$CH_STAMP"
-      else
-        rm -f "$ch_tmp"
-        echo "  WARNING: commit-headless download or checksum failed; forge push will refuse on GitHub"
-      fi
-    fi
-    # git-adopt is the human's counterpart: git finds git-adopt on PATH, so
-    # `git adopt` takes an agent branch as his own before the upstream PR. It
-    # reads the same config and signs with the host's key, so host only.
-    link_entry "$DOTFILES_DIR/bin/git-adopt" "$LOCAL_BIN/git-adopt" "~/.local/bin/git-adopt"
   fi
 
   # Polar desktop scripts. The glob picks up new scripts without touching this

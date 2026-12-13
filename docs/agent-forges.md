@@ -7,7 +7,9 @@ One-time setup so agents open PRs on GitHub and Forgejo as their own identity. B
 ```
 ~/.config/omp-agent/
 ├── config.json                     # ids for both forges
-├── github-app.pem                  # GitHub App private key, chmod 600
+├── github/
+│   ├── token                       # classic PAT, one line, chmod 600
+│   └── gnupg/                      # machine account's signing keyring
 └── forgejo/
     ├── ssh-key, ssh-key.pub        # agent SSH key
     ├── known_hosts
@@ -20,7 +22,8 @@ One-time setup so agents open PRs on GitHub and Forgejo as their own identity. B
 
 ```json
 {"human":{"name":"Tom Grozev","email":"1491414+TomGrozev@users.noreply.github.com"},
- "github":{"owner":"TomGrozev","appId":6191264,"slug":"tom-s-agent","botUserId":368434666},
+ "github":{"owner":"TomGrozev","user":"tomg-agent","id":328556820,
+           "email":"328556820+tomg-agent@users.noreply.github.com","signingKey":"C1888DF9DCA28DDE"},
  "forgejo":{"host":"git.theg.house","sshHost":"ssh.git.theg.house","user":"theg-house-agent","email":"agent@theg.house"}}
 ```
 
@@ -28,38 +31,23 @@ A missing `github` or `forgejo` section disables that forge. No path or name is 
 
 Tools that read it:
 
-- `bin/gh-agent-token`: mints GitHub App installation tokens.
 - `bin/omp-sandbox`: sets the commit identity inside a sandbox.
 - `bin/repo-protect`: applies branch protection.
-- `bin/forge`: picks `gh` or `fj` from the repo's origin remote.
-- `bin/git-adopt`: runs as you, not as an agent, and rewrites agent commits as yours.
 
 Forge detection: a remote URL whose host is `github.com` is GitHub; a host equal to `forgejo.host` or `forgejo.sshHost` is Forgejo; anything else is an error.
 
-## GitHub App setup
+## GitHub machine account setup
 
-1. GitHub, personal account, Settings > Developer settings > GitHub Apps > New GitHub App.
-2. GitHub App name: your choice, for example `tom-s-agent`. Homepage URL: your site.
-3. Webhook: untick **Active**. No webhook.
-4. Permissions:
-   - Contents: Read and write
-   - Pull requests: Read and write
-   - Issues: Read and write
-   - Metadata: Read-only
-5. Create. Note the App ID and the slug (the name in the URL).
-6. Install the App on **All repositories** (left sidebar under the App's settings, or the install prompt).
-7. Generate a private key and save it to `~/.config/omp-agent/github-app.pem`, then `chmod 600` it.
-8. Put `owner`, `appId`, `slug` and `botUserId` in the `github` section of `config.json`.
+GitHub uses a normal machine account, the same model as Forgejo: it has its own token and its own GPG key, so a plain `git push` sends commits that GitHub verifies.
 
-Get `botUserId` as yourself, replacing the slug:
+1. Create the machine account (`tomg-agent` here) and add it as a collaborator on each repo.
+2. Personal account settings > Developer settings > Personal access tokens > Tokens (classic): generate a token with the `repo` scope. Save it as one line in `~/.config/omp-agent/github/token`, then `chmod 600` it.
+3. In `~/.config/omp-agent/github/gnupg`, create an unprotected GPG key. Add its public key to the machine account's GitHub profile.
+4. Put `owner`, `user`, `id`, `email` and `signingKey` in the `github` section of `config.json`.
 
-```sh
-gh api users/tom-s-agent%5Bbot%5D --jq .id
-```
+The commit email is `<id>+<user>@users.noreply.github.com`, which links the commits to the account. The sandbox copies the keyring into a private temp dir so gpg can write there, and git signs with `signingKey` through a wrapper that points at it.
 
-The bot commits as `<slug>[bot]` with the email `<botUserId>+<slug>[bot]@users.noreply.github.com`.
-
-Verify: `bin/gh-agent-token` prints an installation token. If it prints a token, the key, App ID and installation are wired up.
+Verify: inside a sandbox, `gh api user --jq .login` prints the machine account.
 
 ## Forgejo agent setup
 
@@ -81,22 +69,20 @@ The prefix is not decoration. It tells `git adopt`, and you reading `git branch`
 
 ## Pushing an agent branch
 
-Agents publish with `forge push`, never with `git push`, and the difference is not cosmetic. On GitHub the repo's ruleset requires verified signatures, and a bot cannot sign: the GitHub App has no GPG key on the account a commit would verify against, so every commit a raw `git push` delivers shows as unverified and is rejected. GitHub signs commits created through its API itself, so `forge push` replays the branch through the API (`commit-headless`, pinned to a commit in `install.sh`) and the commits arrive verified under the bot's name. The replay rewrites the shas, so the tool resets the local branch onto what it pushed; the shas on the remote are the ones the PR shows.
+Agents publish with `git push -u origin agent/<topic>`, on both forges. The commits carry the agent's own GPG signature, and each forge verifies it against the key registered on the account, GitHub under `github/gnupg`, Forgejo under `forgejo/gnupg`. The branch must be named `agent/<topic>` and be the current branch.
 
-On Forgejo the agent has a real GPG signing key registered on its profile, so its local commits already verify, and `forge push` is a plain `git push --set-upstream`.
-
-Either way the branch must be named `agent/<topic>`, the tree must be clean, and HEAD must be on the branch. A new remote branch is cut from the fork point with the PR base (default: the remote's default branch, or `--base <branch>`); a remote branch holding commits the local branch lacks is refused rather than force-pushed, so a diverged branch becomes a fresh `agent/<topic>`.
+Nothing is rewritten or forced: if the remote branch holds commits the local branch lacks, git rejects the push, so cut a fresh `agent/<topic>` branch.
 
 ## Working in a fork
 
-In a fork the agent opens its PR against the fork, never against upstream.
+In a fork the agent opens its PR against the fork, never against upstream. Both `gh` and `fj` take the repo explicitly, because a fork clone otherwise resolves to the upstream parent.
 
-1. The agent pushes `agent/<topic>` to the fork and opens a PR with `forge pr create`; that PR targets the fork's default branch.
+1. The agent pushes `agent/<topic>` to the fork and opens a PR against the fork's default branch: `gh pr create -R <owner>/<repo> ...` or `fj -H <host> pr -R origin ...`.
 2. You read the PR there.
-3. You run `git adopt` on your own machine, which re-authors the agent commits as yours.
+3. You run `git adopt <base>` on your own machine, which re-authors the agent commits as yours.
 4. You push the branch to upstream and open the upstream PR yourself.
 
-Step 4 is the reason for step 3: upstream sees your commits, signed and authored by you, with the agent credited in a trailer.
+Step 4 is the reason for step 3: upstream sees your commits, signed and authored by you.
 
 ## Working on an open PR branch
 
@@ -105,31 +91,23 @@ An agent does not push to a PR branch that is not its own. To answer review comm
 ```sh
 git checkout -b agent/review-fix your-branch
 git commit ...
-forge pr create --title ... --body-file ... --base your-branch
+gh pr create -R <owner>/<repo> --head agent/review-fix --base your-branch --title ... --body-file ...
 ```
 
-The base is your branch, so the PR shows only the agent's commits. When it is merged into your branch, the commits land there under the agent's name; run `git adopt` on your branch before the upstream PR if those commits should be yours.
+The base is your branch, so the PR shows only the agent's commits. When it is merged into your branch, the commits land there under the agent's name; run `git adopt <base>` on your branch before the upstream PR if those commits should be yours.
 
 ## Adopt agent commits
 
-`git adopt` runs as you, on your machine, outside the sandbox. It rebuilds commits so they are yours: author and committer become your git identity, each selected commit is signed with your key, and the `Co-authored-by` trailer naming you becomes one crediting the agent.
+`git adopt [<base>]` is a git alias in this repo's `.gitconfig`. It runs as you, on your machine, outside the sandbox, and rewrites every commit since `<base>` as yours: author and committer become your git identity, each commit is signed with your key, and nothing is pushed.
 
 ```sh
-git checkout agent/topic
-git adopt              # pick commits in fzf, then confirm
-git adopt --dry-run    # print the plan, change nothing
-git adopt --all-agent --yes   # scripting: every agent commit, no prompt
+git adopt                 # rewrite the commits since @{upstream}
+git adopt origin/main     # or name the base explicitly
 ```
 
-The range is `<base>..HEAD`. The base defaults to the merge-base with `upstream/<default branch>` when an `upstream` remote exists, else `origin/<default branch>`; pass one to override it.
+It calls `git rebase --exec 'git commit --amend --no-edit --reset-author -S' <base>`, so it needs a clean tree.
 
-The picker lists the commits in the range, oldest first, marks the agent-authored ones (author email is the agent's address from `config.json`) and preselects them. Tab selects, `Ctrl-T` toggles all, and the preview is `git show` for the commit under the cursor. A commit you leave unselected keeps its author.
-
-The commits are rebuilt, not patched. Trees and the index do not change, so no conflict is possible, but every commit after the first rewritten one gets a new hash, including the ones left as authored. The tool refuses a dirty tree, a rebase in progress, and a detached HEAD.
-
-The old history stays at `refs/adopt/backup/<branch>`. Restore it with `git reset --hard refs/adopt/backup/<branch>`. Nothing is pushed: the tool prints the `git push --force-with-lease` to run.
-
-`ADOPT_NO_SIGN=1` skips signing. It exists for tests; a real adopt signs.
+The commits keep whatever `Co-authored-by` trailers they had, so the line naming you now repeats the author. Replacing it with one naming the agent, `Co-authored-by: tomg-agent <328556820+tomg-agent@users.noreply.github.com>`, is optional.
 
 ## Merging a PR
 

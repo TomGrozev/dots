@@ -4,15 +4,17 @@
 # is a reviewed PR, squash-merged from the forge's web UI, and so the agent can
 # only write refs under `agent/`, on both forges.
 #
-# Run this as yourself, outside the sandbox: GitHub reads your own `gh` token,
-# Forgejo reads $FORGEJO_TOKEN or the token `fj auth login` saved. Agents never
-# run it and never merge; they push a branch, open a PR, and wait for your
-# approval, which is the merge.
+# Run this as yourself, outside the sandbox: GitHub reads your own `gh` token to
+# add the agent as a collaborator, then the agent's token from
+# ~/.config/omp-agent/github/token to accept the invitation; Forgejo reads
+# $FORGEJO_TOKEN or the token `fj auth login` saved. Agents never run it and
+# never merge; they push a branch, open a PR, and wait for your approval, which
+# is the merge.
 #
 # The forge is picked from the target's host: github.com is GitHub, the
 # configured Forgejo host or ssh host is Forgejo. Both hosts and the agent's
-# Forgejo account come from the agent config at
-# $OMP_AGENT_CONFIG_DIR/config.json, default ~/.config/omp-agent.
+# accounts come from the agent config at $OMP_AGENT_CONFIG_DIR/config.json,
+# default ~/.config/omp-agent.
 #
 # Re-running is harmless: every request sets the same values.
 
@@ -76,7 +78,9 @@ github.com. Any other host must be the configured Forgejo host or ssh host.
               public state without credentials to shape the output, so
               visibility and the default branch can be unknown.
 
-GitHub needs `gh auth login`; Forgejo needs $FORGEJO_TOKEN or fj's saved token.
+GitHub needs `gh auth login` as yourself and the agent's token saved under
+~/.config/omp-agent/github/token. Forgejo needs $FORGEJO_TOKEN or fj's saved
+token.
 EOF
 }
 
@@ -85,21 +89,23 @@ die() {
   exit 1
 }
 
-# The Forgejo host, its ssh host and the agent's account name come from the
-# agent config; a missing forgejo section leaves them empty, which makes a
-# Forgejo target unsupported rather than guessing a host.
+# The GitHub agent account name and the Forgejo host, its ssh host and the
+# agent's account name come from the agent config; a missing section leaves
+# them empty, which makes that forge unsupported rather than guessing.
 config_dir=${OMP_AGENT_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omp-agent}
 config=$config_dir/config.json
+GITHUB_AGENT=
 FORGEJO_HOST=
 FORGEJO_SSH_HOST=
 FORGEJO_AGENT=
 FORGEJO_API=
 if [ -r "$config" ]; then
   command -v jq >/dev/null 2>&1 || die "jq is required but was not found on PATH"
-  forgejo_fields=$(jq -r '(.forgejo // {}) |
-    [(.host // ""), (.sshHost // ""), (.user // "")] | @tsv' "$config" 2>/dev/null) ||
+  agent_fields=$(jq -r '(.github // {}) as $g | (.forgejo // {}) as $f |
+    [($g.user // ""),
+     ($f.host // ""), ($f.sshHost // ""), ($f.user // "")] | @tsv' "$config" 2>/dev/null) ||
     die "cannot parse $config as JSON"
-  IFS=$'\t' read -r FORGEJO_HOST FORGEJO_SSH_HOST FORGEJO_AGENT <<<"$forgejo_fields"
+  IFS=$'\t' read -r GITHUB_AGENT FORGEJO_HOST FORGEJO_SSH_HOST FORGEJO_AGENT <<<"$agent_fields"
   if [ -n "$FORGEJO_HOST" ]; then
     FORGEJO_API="https://$FORGEJO_HOST/api/v1"
   fi
@@ -122,7 +128,7 @@ print_request() {
 # One request a real run sends. In --dry-run it is printed, never sent.
 request() {
   local method=$1 url=$2 body=${3-}
-  local -a args=(-sS -H 'Accept: application/json')
+  local -a args=(-sS -X "$method" -H 'Accept: application/json')
   if [ -n "$TOKEN" ]; then
     args+=(-H "Authorization: $AUTH_SCHEME $TOKEN")
   fi
@@ -198,6 +204,40 @@ ensure_github_ruleset() {
   fi
 }
 
+# The agent's own token, read at run time so it never lands in a config file.
+github_agent_token() {
+  local file=$config_dir/github/token
+  [ -r "$file" ] || die "no GitHub token for the agent at $file"
+  tr -d '\r\n' <"$file"
+}
+
+# The agent works as a plain write collaborator: it pushes agent/** branches and
+# opens PRs, while the admin role keeps merge and bypass power for the human.
+# Only the invited account can accept its invitation, so that request runs with
+# the agent's token. A collaborator that is already there needs neither request.
+ensure_github_collaborator() {
+  local http agent_token invitations invitation_id
+  [ -n "$GITHUB_AGENT" ] || die "$config has no github.user"
+  http=$(http_status "$GITHUB_API/repos/$OWNER/$REPO/collaborators/$GITHUB_AGENT")
+  if [ "$http" = 204 ]; then
+    say "collaborator $GITHUB_AGENT: already has access"
+    return 0
+  fi
+  request PUT "$GITHUB_API/repos/$OWNER/$REPO/collaborators/$GITHUB_AGENT" '{"permission":"push"}'
+  say "collaborator $GITHUB_AGENT: push access"
+
+  agent_token=$(github_agent_token)
+  invitations=$(TOKEN=$agent_token AUTH_SCHEME=Bearer fetch "$GITHUB_API/user/repository_invitations")
+  invitation_id=$(jq -r --arg slug "$SLUG" \
+    '[.[] | select(.repository.full_name == $slug) | .id] | first // empty' <<<"$invitations")
+  if [ -n "$invitation_id" ]; then
+    TOKEN=$agent_token AUTH_SCHEME=Bearer request PATCH "$GITHUB_API/user/repository_invitations/$invitation_id"
+    say "collaborator $GITHUB_AGENT: invitation accepted"
+  else
+    say "collaborator $GITHUB_AGENT: no pending invitation found"
+  fi
+}
+
 # github.com: squash-only settings, then a ruleset that requires a review and
 # blocks force-push and deletion on the default branch, and one that leaves only
 # agent/** writable without bypass permission.
@@ -212,6 +252,8 @@ protect_github() {
 
   request PATCH "$GITHUB_API/repos/$OWNER/$REPO" "$GITHUB_SETTINGS"
   say "settings: squash-only merges, PR title and commit messages in the squash commit, merged branches deleted"
+
+  ensure_github_collaborator
 
   private=$(json_field '.private' "$repo_json")
   if [ "$private" = true ]; then
@@ -307,6 +349,13 @@ dry_run_github() {
 
   print_request PATCH "$GITHUB_API/repos/$OWNER/$REPO" "$GITHUB_SETTINGS"
   say "settings: would set squash-only merges, PR title and commit messages in the squash commit, merged branches deleted"
+
+  [ -n "$GITHUB_AGENT" ] || die "$config has no github.user"
+  print_request PUT "$GITHUB_API/repos/$OWNER/$REPO/collaborators/$GITHUB_AGENT" '{"permission":"push"}'
+  say "collaborator $GITHUB_AGENT: would add with push access, skipping if already a collaborator"
+  print_request GET "$GITHUB_API/user/repository_invitations"
+  print_request PATCH "$GITHUB_API/user/repository_invitations/<id>"
+  say "collaborator $GITHUB_AGENT: would accept the pending invitation with the agent's token"
 
   if [ "$private" = true ]; then
     say "warning: private repository: GitHub Free applies no rulesets or branch protection to private repos; only the merge settings apply"
