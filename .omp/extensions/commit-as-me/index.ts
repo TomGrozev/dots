@@ -93,6 +93,10 @@ export async function createDefault(options: CreateOptions = {}): Promise<Commit
 	const denyConfigPath = join(stateDir, "deny-gitconfig");
 	const gnupgHome = join(stateDir, "gnupg");
 	const overlay = neutralBaseEnv({ denyConfigPath, gnupgHome });
+	// The sandbox has no human SSH agent or keys; its ~/.ssh/config reaches only
+	// the Forgejo agent account's key, so ssh stays usable there. The safety net
+	// also refuses every git network command while GIT_SSH_COMMAND is set.
+	if (sandbox) delete overlay.GIT_SSH_COMMAND;
 	// Scaffold unconditionally: the eval kernel and every shell are
 	// credential-neutral whether or not anything is staged.
 	writeDenyConfig(denyConfigPath);

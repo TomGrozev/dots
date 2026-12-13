@@ -23,7 +23,9 @@ human's existing git identity and signing key.
 
 At load the process env gets:
 
-- `SSH_AUTH_SOCK` removed, and `GIT_SSH_COMMAND=false`.
+- `SSH_AUTH_SOCK` removed, and `GIT_SSH_COMMAND=false` outside `bin/omp-sandbox`.
+  Inside it the sandbox has no human SSH keys, and its generated ssh config
+  reaches only the Forgejo agent account, so ssh is left alone.
 - `GIT_TERMINAL_PROMPT=0`, so no credential prompt can block.
 - `GH_TOKEN`, `GITHUB_TOKEN` and `GH_ENTERPRISE_TOKEN` set to an invalid
   sentinel, which also defeats the macOS keyring.

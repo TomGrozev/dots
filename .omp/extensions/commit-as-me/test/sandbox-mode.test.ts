@@ -43,4 +43,12 @@ describe("sandbox mode", () => {
 		expect(existsSync(join(stateDir, "deny-gitconfig"))).toBe(true);
 		expect(existsSync(join(stateDir, "gnupg"))).toBe(true);
 	});
+
+	test("a sandbox bind leaves ssh to the sandbox's own config", async () => {
+		const sandboxed = await createDefault({ stateDir, sandbox: true });
+		const host = await createDefault({ stateDir, sandbox: false });
+
+		expect("GIT_SSH_COMMAND" in sandboxed.neutralEnv).toBe(false);
+		expect(host.neutralEnv.GIT_SSH_COMMAND).toBe("false");
+	});
 });
