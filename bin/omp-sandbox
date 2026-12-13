@@ -26,6 +26,12 @@
 # host-executed install script. Set OMP_SANDBOX_DOTS_RW=1 to develop the
 # dotfiles from inside the sandbox; only then is ~/dots bound writable.
 #
+# ~/.omp/plugins is read-only for the same reason: a plugin is code omp loads.
+# Set OMP_SANDBOX_PLUGINS_RW=1 for the command that manages them
+# (`omp plugin install|uninstall|link|upgrade`); only then is that tree bound
+# writable. Without it those commands fail as "npm uninstall failed", because
+# the manager swallows bun's stderr.
+#
 # Git identity: the home is a tmpfs, so the agent's global git config is
 # generated per launch and bound at a fixed path (GIT_CONFIG_GLOBAL). It
 # includes the human ~/.gitconfig for the tooling (delta, editor, aliases) and
@@ -207,6 +213,11 @@ runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$uid}
 case "${OMP_SANDBOX_DOTS_RW:-}" in
 1 | true | yes) dots_rw=1 ;;
 *) dots_rw=0 ;;
+esac
+
+case "${OMP_SANDBOX_PLUGINS_RW:-}" in
+1 | true | yes) plugins_rw=1 ;;
+*) plugins_rw=0 ;;
 esac
 
 # Both forges' identities and credentials come from one config file, so read it
@@ -394,6 +405,11 @@ if [ -d "$home_dir/.omp" ]; then
   add_rw "$home_dir/.omp/run/mnemopi"
   # MCP tool-list cache (SQLite); the rest of run/daemon stays read-only.
   add_rw "$home_dir/.omp/run/daemon/modules/mcp"
+  # Plugin management rewrites this tree, but plugins are code omp loads, so it
+  # stays read-only unless the caller opts in for that one command.
+  if [ "$plugins_rw" = 1 ]; then
+    add_rw "$home_dir/.omp/plugins"
+  fi
 fi
 
 # Agent toolchains. ~/.local is read-only: it holds the omp binary and the
