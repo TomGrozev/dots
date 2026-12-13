@@ -418,6 +418,15 @@ add_ro "$home_dir/.asdf"
 if [ -d "$home_dir/.local" ]; then
   bwrap_args+=(--ro-bind "$home_dir/.local" "$home_dir/.local")
   bwrap_args+=(--tmpfs "$home_dir/.local/share/keyrings")
+  # fj keeps the human's Forgejo token in this dir and has no env override, so
+  # mask it, then bind the keys.json of git.theg.house's agent account
+  # (theg-house-agent, made by ~/.config/forgejo-agent/register.sh) when it exists.
+  if [ -d "$home_dir/.local/share/forgejo-cli" ]; then
+    bwrap_args+=(--tmpfs "$home_dir/.local/share/forgejo-cli")
+    agent_fj_keys=$home_dir/.config/forgejo-agent/fj/forgejo-cli/keys.json
+    [ -f "$agent_fj_keys" ] &&
+      bwrap_args+=(--ro-bind "$agent_fj_keys" "$home_dir/.local/share/forgejo-cli/keys.json")
+  fi
   # Data that interactive tools rewrite as they run: zoxide's database,
   # direnv's allow-list, and the per-tool directories inside ~/.local/state.
   for writable in state share/zoxide share/direnv; do
