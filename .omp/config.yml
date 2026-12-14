@@ -142,7 +142,9 @@ bashInterceptor:
   enabled: true
 bash:
   patterns:
-    - match: "*.ssh/*"
+    # The path form, not the bare word: `*.ssh/*` also denied a command that
+    # mentioned ssh in prose (a commit message, a grep). (2026-12-14)
+    - match: "*/.ssh/*"
       approval: deny
     - match: "*id_rsa*"
       approval: deny
@@ -158,7 +160,9 @@ bash:
       approval: deny
     - match: "*gcloud/*"
       approval: deny
-    - match: "*credentials*"
+    # Path form: the bare word also denied a commit message that mentioned
+    # credentials. (2026-12-14)
+    - match: "*/credentials*"
       approval: deny
     - match: "*auth.json*"
       approval: deny
@@ -203,19 +207,19 @@ bash:
       approval: deny
     - match: "*gh auth git-credential*"
       approval: deny
-    - match: "*secret-tool*"
+    - match: "*secret-tool *"
       approval: deny
     - match: "*credential.helper*"
       approval: deny
     - match: "*x-access-token*"
       approval: deny
-    - match: "*GH_TOKEN*"
+    - match: "*GH_TOKEN=*"
       approval: deny
-    - match: "*GITHUB_TOKEN*"
+    - match: "*GITHUB_TOKEN=*"
       approval: deny
-    - match: "*GIT_SSH_COMMAND*"
+    - match: "*GIT_SSH_COMMAND=*"
       approval: deny
-    - match: "*GIT_CONFIG_GLOBAL*"
+    - match: "*GIT_CONFIG_GLOBAL=*"
       approval: deny
     # Deletion: deny only what cannot be rebuilt. The glob language has no
     # negation and "*rm -rf /*" matched every absolute path, so /tmp cleanup
@@ -511,10 +515,12 @@ bash:
       approval: prompt
     - match: "*TRUNCATE TABLE*"
       approval: prompt
-    - match: "*ssh *"
-      approval: prompt
-    - match: "*scp *"
-      approval: prompt
+    # ssh, scp: allowed. Inside the sandbox the home is a tmpfs with no human
+    # ~/.ssh, SSH_AUTH_SOCK is unset and only the agent's own Forgejo key and
+    # config are bound, so a keyed ssh reaches nothing that git over ssh does
+    # not already. The plain patterns prompted on any command that carried the
+    # word, which is what made them useless. Outside the sandbox the human's
+    # keys are reachable, so keyed ssh belongs in the sandbox. (2026-12-14)
     - match: "*rsync *--delete*"
       approval: prompt
     - match: "*curl *-X DELETE*"

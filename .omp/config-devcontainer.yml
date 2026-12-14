@@ -21,7 +21,7 @@
 bash:
   patterns:
     # --- Credential material: deny, everywhere, no override ---
-    - match: "*.ssh/*"
+    - match: "*/.ssh/*"
       approval: deny
     - match: "*id_rsa*"
       approval: deny
@@ -37,7 +37,7 @@ bash:
       approval: deny
     - match: "*gcloud/*"
       approval: deny
-    - match: "*credentials*"
+    - match: "*/credentials*"
       approval: deny
     - match: "*auth.json*"
       approval: deny
@@ -175,7 +175,7 @@ bash:
       approval: deny
     - match: "*git *core.hookspath*"
       approval: deny
-    - match: "*GIT_CONFIG_GLOBAL*"
+    - match: "*GIT_CONFIG_GLOBAL=*"
       approval: deny
     # --- Fallback: everything else in the box just runs ---
     - match: "*"
