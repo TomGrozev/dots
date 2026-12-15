@@ -962,6 +962,26 @@ if [ "$AGENT_POD" != "true" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
       echo "  WARNING: systemctl --user is unavailable; enable the update check timer from a desktop session:"
       echo "    systemctl --user enable --now dots-update-check.timer"
     fi
+
+    # The Claude Code usage pill reads the login the CLI stores but cannot
+    # renew it itself; bin/claude-login-refresh explains why.
+    echo ""
+    echo "Scheduling the Claude Code login refresh..."
+    link_entry "$DOTFILES_DIR/bin/claude-login-refresh" \
+      "$LOCAL_BIN/claude-login-refresh" "~/.local/bin/claude-login-refresh"
+    link_entry "$DOTFILES_DIR/.config/systemd/user/claude-login-refresh.service" \
+      "$HOME/.config/systemd/user/claude-login-refresh.service" \
+      ".config/systemd/user/claude-login-refresh.service"
+    link_entry "$DOTFILES_DIR/.config/systemd/user/claude-login-refresh.timer" \
+      "$HOME/.config/systemd/user/claude-login-refresh.timer" \
+      ".config/systemd/user/claude-login-refresh.timer"
+    if systemctl --user daemon-reload; then
+      systemctl --user enable --now claude-login-refresh.timer ||
+        echo "  WARNING: could not start the login refresh timer; run: systemctl --user enable --now claude-login-refresh.timer"
+    else
+      echo "  WARNING: systemctl --user is unavailable; enable the login refresh timer from a desktop session:"
+      echo "    systemctl --user enable --now claude-login-refresh.timer"
+    fi
   elif [ "$UNAME_OS" = "darwin" ]; then
     echo ""
     echo "Installing the update check LaunchAgent..."

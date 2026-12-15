@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodic renewal of the Claude Code login
+
+[Timer]
+# The script acts only in the last hour of an eight-hour token, so a tick this
+# often costs one jq read and nothing else. The boot run covers a login whose
+# token expired while the machine was off; a missed tick is not worth a
+# Persistent=, since the next one is a quarter of an hour away.
+OnBootSec=2min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target

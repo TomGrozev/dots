@@ -187,6 +187,14 @@ What the plugins add:
   login. The assignments and its "Restore at
   login" switch are configured in the plugin's panel.
 
+The usage pill reads the OAuth login Claude Code keeps in
+`~/.claude/.credentials.json`, but only the CLI can renew it: a refresh the
+plugin does itself is rejected once the CLI has rotated the token, and the pill
+then freezes on the last numbers it fetched until a terminal `claude` run
+rewrites the file. `claude-login-refresh.timer` runs every fifteen minutes and
+asks the CLI for a refresh an hour before the stored token expires, so the file
+always holds a live one for the pill and for anything else that reads it.
+
 Some plugins need a one-time setup in their settings (the gear in the panel):
 an API key for `neuralwatt`, "Install model" for `wallpaper_depth`, and the
 app list plus "Restore at login" for `workspace-restore`.

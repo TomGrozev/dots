@@ -1,0 +1,6 @@
+[Unit]
+Description=Renew the Claude Code login before it expires
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/claude-login-refresh

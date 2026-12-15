@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Keep the Claude Code login fresh for the tools that read it.
+#
+# Claude Code stores its OAuth login in ~/.claude/.credentials.json, and the
+# refresh token behind it belongs to the CLI: a third party that refreshes it
+# itself (the Noctalia usage pill's get-claude-usage does) is rejected once the
+# CLI has rotated that token, then keeps serving the numbers it cached before,
+# and only recovers when a terminal `claude` run rewrites the file. The CLI's
+# own refresh does hold, so this asks the CLI for one an hour ahead of the
+# stored expiry, leaving a live token for every reader (the pill, CodexBar).
+
+set -euo pipefail
+
+CREDS="$HOME/.claude/.credentials.json"
+# The token lives about eight hours. An hour of headroom keeps a suspended
+# laptop from waking already past it, and costs one jq read per timer tick.
+SKEW=3600
+
+# Milliseconds since the epoch, or 0 when the file carries no usable stamp.
+expiry_secs() {
+  local ms
+  ms=$(jq -r '.claudeAiOauth.expiresAt // 0' "$CREDS" 2>/dev/null || echo 0)
+  case "$ms" in '' | *[!0-9]*) ms=0 ;; esac
+  echo $((ms / 1000))
+}
+
+# Not signed in: nothing to keep fresh. A refresh attempt would only replay the
+# missing-login error into the journal on every tick.
+[ -r "$CREDS" ] || exit 0
+[ "$(expiry_secs)" -gt 0 ] || exit 0
+
+now=$(date +%s)
+if [ "$(expiry_secs)" -gt $((now + SKEW)) ]; then
+  exit 0
+fi
+
+# A login file with no CLI behind it means every refresh will fail, and the
+# warning below would blame the login instead of the missing command.
+if ! command -v claude >/dev/null 2>&1; then
+  echo "claude-login-refresh: no claude on PATH, so the stored login cannot be renewed" >&2
+  exit 0
+fi
+
+# `claude doctor` is the cheap command that authenticates: it fetches managed
+# settings and the organization policy with the stored login, where
+# `claude auth status` only reads local state. Authenticating is what makes the
+# CLI refresh a token that is about to expire.
+timeout 120 claude doctor >/dev/null 2>&1 || true
+
+# The refresh has to land in the file, since that is what the readers parse.
+if [ "$(expiry_secs)" -le "$now" ]; then
+  echo "claude-login-refresh: claude doctor left the login expired; sign in again with: claude auth login" >&2
+fi
