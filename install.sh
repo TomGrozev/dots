@@ -70,13 +70,14 @@ link_entry() {
 
 # Print one string field of a JSON file by dotted path, e.g. github.user (empty
 # when absent). node is the one interpreter the pod image is guaranteed to
-# carry; python3 and jq are not.
+# carry; python3 and jq are not. The arguments travel as env vars because the
+# pod's node is bun, whose `-e` drops the first positional argument.
 pod_json_value() {
-  node -e '
-    const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    const v = process.argv[2].split(".").reduce((o, k) => (o == null ? o : o[k]), c);
+  POD_JSON_FILE=$1 POD_JSON_KEY=$2 node -e '
+    const c = JSON.parse(require("fs").readFileSync(process.env.POD_JSON_FILE, "utf8"));
+    const v = process.env.POD_JSON_KEY.split(".").reduce((o, k) => (o == null ? o : o[k]), c);
     process.stdout.write(typeof v === "string" ? v : "");
-  ' "$1" "$2" 2>/dev/null || true
+  ' 2>/dev/null || true
 }
 
 # Pods sign with the agent account's own key, not the human's, so bake plain
