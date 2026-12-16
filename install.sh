@@ -909,14 +909,13 @@ AWK
 fi # AGENT_POD guard: dotfile, .config and captain-miao symlinks
 
 # --- Install Homebrew packages (macOS) ---
-# The Brewfile starts comment-only, so this does nothing until it is dumped on
-# the Mac (see README). A failure must not abort the install: the host keeps
-# its current packages.
+# A failure must not abort the install: the host keeps its current packages.
+# The prefix is admin-owned, so dots-brew runs brew as its owner when needed.
 if [ "$UNAME_OS" = "darwin" ] && [ "$AGENT_POD" != "true" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
-  if command -v brew >/dev/null 2>&1; then
+  if [ -x /opt/homebrew/bin/brew ] || [ -x /usr/local/bin/brew ] || command -v brew >/dev/null 2>&1; then
     echo ""
     echo "Installing Homebrew packages..."
-    brew bundle --file="$DOTFILES_DIR/packages/Brewfile" ||
+    "$DOTFILES_DIR/bin/dots-brew" bundle --no-upgrade --file="$DOTFILES_DIR/packages/Brewfile" ||
       echo "  WARNING: brew bundle failed; check packages/Brewfile and the network"
   else
     echo "  Skipping Homebrew packages (brew not installed)"

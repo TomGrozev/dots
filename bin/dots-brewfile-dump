@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+
+# dots-brewfile-dump: refresh packages/Brewfile from the Mac's Homebrew state.
+#
+# `bundle dump` records only explicitly installed (top-level) packages, so
+# dependency-only formulae stay out of the committed list. The --no-* flags
+# keep the file to the formulae and casks that install.sh bundles.
+#
+# Runs on macOS's bash 3.2.
+
+set -eu
+
+repo_dir=$(cd "$(dirname "$0")/.." && pwd)
+dest=${1-$repo_dir/packages/Brewfile}
+case $dest in
+  -*)
+    printf 'usage: dots-brewfile-dump [destination]\n' >&2
+    exit 2
+    ;;
+esac
+
+brew=
+for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+  if [ -x "$candidate" ]; then
+    brew=$candidate
+    break
+  fi
+done
+if [ -z "$brew" ]; then
+  brew=$(command -v brew 2>/dev/null) || brew=
+fi
+if [ -z "$brew" ]; then
+  printf 'dots-brewfile-dump: brew not found\n' >&2
+  exit 1
+fi
+
+export HOMEBREW_NO_AUTO_UPDATE=1
+exec "$brew" bundle dump --force --no-describe --no-tap --no-mas --no-vscode --no-go --no-cargo --no-uv --no-flatpak --no-winget --no-krew --no-npm --file="$dest"

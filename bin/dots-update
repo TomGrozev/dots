@@ -93,7 +93,7 @@ notify_macos() {
 # keeps the previous count instead of recording a wrong one.
 check_updates() {
   local updates status repo_count aur_count aur_updates
-  local brew formulas casks formula_count cask_count
+  local brew formulas casks formula_count cask_count prefix
 
   case $UNAME_OS in
   Linux)
@@ -129,9 +129,12 @@ check_updates() {
       warn "brew not found"
       return 1
     fi
-    if ! "$brew" update --quiet >/dev/null 2>&1; then
-      warn "brew update failed"
-      return 1
+    prefix=$("$brew" --prefix 2>/dev/null) || prefix=
+    if [ -n "$prefix" ] && [ -w "$prefix" ]; then
+      if ! "$brew" update --quiet >/dev/null 2>&1; then
+        warn "brew update failed"
+        return 1
+      fi
     fi
     formulas=$("$brew" outdated --quiet --formula 2>/dev/null) || {
       warn "brew outdated failed"
@@ -209,8 +212,7 @@ upgrade_packages() {
     fi
     info ""
     info "==> Upgrading Homebrew packages"
-    "$brew" update || return 1
-    "$brew" upgrade || return 1
+    "$REPO_DIR/bin/dots-brew" upgrade || return 1
     ;;
   *)
     info "==> No package upgrade for this system, skipping"

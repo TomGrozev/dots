@@ -47,6 +47,7 @@ The install script performs the following:
 6. **Integration**: Configures `r3` public URLs for Coder workspaces.
 7. **Arch Linux packages**: On Arch hosts only, installs `packages/arch.txt` with pacman and `packages/aur.txt` with yay (bootstrapped if missing). The list includes `pacman-contrib`, whose `checkupdates` provides the pending-update count (see [Updating](#updating)). On any Linux host, installs omp into `~/.local/bin` when no omp exists, and runs `omp update` when that copy is present; an omp that lives elsewhere on `PATH` (devcontainer image, system install) is left alone. The omp plugins are reinstalled on each run so they follow their npm range and git branch. Find packages installed outside the lists with `pacman -Qqen` (repo) and `pacman -Qqem` (AUR).
 8. **Dictation (Arch Linux desktop)**: On Arch desktops only (not macOS, devcontainers, agent pods or headless hosts), installs OpenWhispr from the AUR and a systemd user service running the vendored `openwhispr-soniox-proxy` in `.config/openwhispr-soniox-proxy/` (MIT; see its `LICENSE`). In OpenWhispr, set **Settings → Speech to Text → Custom** to endpoint `http://127.0.0.1:8788/v1`, model `stt-async-v6`, and your Soniox API key. The unit sets `SONIOX_REGION=jp`; the API key must come from a project in that region (supported values: `us`, `eu`, `jp`, `in`). The proxy asks Soniox for its model list on first use and follows the newest `stt-async-vN`, so a new Soniox release needs no edit; pin `SONIOX_MODEL` to override discovery. It also exposes an OpenAI-compatible `POST /v1/audio/speech` that follows the newest `tts-rt-vN` (pin `SONIOX_TTS_MODEL` to override), but OpenWhispr has no custom TTS provider setting, so that endpoint is unused by OpenWhispr and is only for other OpenAI-compatible clients.
+9. **macOS packages**: On macOS hosts only, installs `packages/Brewfile` with `brew bundle --no-upgrade`, run through `bin/dots-brew`. Homebrew stays in the admin-owned system prefix (`/opt/homebrew`), so `dots-brew` runs the command as the owner of the prefix (`admin` on this Mac) via `su` when the current user cannot write it; the admin account owns and updates the packages, and casks needing sudo can still be installed by the admin. Casks stay in the default `/Applications`. The Brewfile mirrors the Arch tool set; macOS-provided and Linux-only packages are omitted.
 
 ### Updating
 `dots-update` upgrades the machine and then refreshes the dotfiles:
@@ -73,11 +74,17 @@ The count refreshes every six hours from `dots-update-check.timer` on Arch
 (enabled by `install.sh`) and from the `dev.dots.update-check` LaunchAgent on
 macOS, which also posts a notification when a non-zero count changes.
 
-macOS packages live in `packages/Brewfile`. On the Mac, dump the installed set
-once and commit the result:
+`packages/Brewfile` is the committed macOS package list; `install.sh` installs
+it through `bin/dots-brew` like `packages/arch.txt` on Arch. Package upgrades
+run through `bin/dots-brew`, prompting for the admin via `su` when needed.
+Update checks read Homebrew's cached metadata when the prefix is admin-owned,
+so the LaunchAgent needs no admin prompt.
+`packages/Brewfile` holds only top-level formulae and casks. The dump records
+explicitly installed packages, not dependency-only formulae, so never add a
+dependency by hand. Refresh it from the Mac with:
 
 ```bash
-brew bundle dump --force --file=packages/Brewfile
+bin/dots-brewfile-dump
 ```
 
 The dump overwrites the file, comments included, so notes stay here in README.

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+
+# dots-brew: run a Homebrew command against the system prefix, even when that
+# prefix is owned by an admin account and not writable by the current user.
+#
+# Runs on macOS's bash 3.2.
+
+set -u
+
+if [ "$#" -eq 0 ]; then
+  printf 'usage: dots-brew upgrade | dots-brew <brew-command> [args...]\n' >&2
+  exit 2
+fi
+if [ "$1" = upgrade ] && [ "$#" -gt 1 ]; then
+  printf 'usage: dots-brew upgrade\n' >&2
+  exit 2
+fi
+
+brew=
+for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+  if [ -x "$candidate" ]; then
+    brew=$candidate
+    break
+  fi
+done
+if [ -z "$brew" ]; then
+  brew=$(command -v brew 2>/dev/null) || brew=
+fi
+if [ -z "$brew" ]; then
+  printf 'dots-brew: brew not found\n' >&2
+  exit 1
+fi
+
+prefix=$("$brew" --prefix 2>/dev/null) || prefix=
+if [ -z "$prefix" ]; then
+  printf 'dots-brew: cannot determine Homebrew prefix from %s\n' "$brew" >&2
+  exit 1
+fi
+
+quoted_brew=$(printf '%q' "$brew")
+if [ "$1" = upgrade ]; then
+  # One command string so the admin is prompted for su only once.
+  command_string="$quoted_brew update && $quoted_brew upgrade"
+else
+  command_string=$quoted_brew
+  for arg in "$@"; do
+    quoted=$(printf '%q' "$arg")
+    command_string="$command_string $quoted"
+  done
+fi
+
+if [ -w "$prefix" ]; then
+  if [ "$1" = upgrade ]; then
+    "$brew" update && "$brew" upgrade
+    exit $?
+  fi
+  exec "$brew" "$@"
+fi
+
+# Homebrew's default prefix is admin-owned and cannot be written without sudo.
+# Run brew as the prefix owner so it can update its own files without sudo.
+owner=$(stat -f '%Su' "$prefix" 2>/dev/null || stat -c '%U' "$prefix" 2>/dev/null) || owner=
+if [ -z "$owner" ] || [ "$owner" = "$(id -un)" ]; then
+  printf 'dots-brew: prefix %s is not writable and has no other owner to run as\n' "$prefix" >&2
+  exit 1
+fi
+if [ ! -t 0 ]; then
+  printf 'dots-brew: prefix %s is owned by %s and needs a terminal to run brew as that user\n' "$prefix" "$owner" >&2
+  exit 1
+fi
+
+printf 'dots-brew: running brew as %s (owner of %s)\n' "$owner" "$prefix" >&2
+exec su "$owner" -c "$command_string"
