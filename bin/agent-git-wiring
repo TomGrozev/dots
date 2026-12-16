@@ -14,16 +14,23 @@
 # Writes into --out:
 #   gitconfig                 GitHub agent identity and signing key, the GitHub
 #                             credential helper, the Forgejo includeIf entries,
-#                             core.hooksPath
+#                             the config hooks agent-push-guard and
+#                             agent-coauthor
 #   gitconfig-forgejo         the Forgejo agent identity, included only for
 #                             Forgejo remotes
 #   git-credential-github     reads github/token at call time
 #   ssh-config                the agent key and pinned host key for the Forgejo
 #                             ssh host
-#   hooks/pre-push            refuses every ref outside refs/heads/agent/*, then
-#                             chains to the repository's own pre-push hook
-#   hooks/prepare-commit-msg  the human's co-author trailer, when a human is
+#   hooks/push-guard          refuses protected branches, tags, deletions and
+#                             non-fast-forward updates over an unfetched tip
+#   hooks/coauthor-trailer    the human's co-author trailer, when a human is
 #                             named
+#
+# The hooks are git config hooks (git 2.54 and later). A repository's hooks
+# directory and core.hooksPath cannot hide them, and git runs them before the
+# repository's own hook. The forge rulesets are the real boundary; these hooks
+# give the agent an early warning. On older git the config hooks are ignored and
+# only the forge guards pushes.
 #
 # Signing keys stay the caller's job, because the key sources differ (a host
 # keeps gnupg dirs, a pod mounts one armored key per forge): the caller imports
@@ -128,6 +135,22 @@ mkdir -p "$out/hooks" || {
   exit 1
 }
 
+# Config hooks need git 2.54. Older git silently skips them, so say so.
+git_version=$(git --version 2>/dev/null | awk '{ print $3 }') || git_version=""
+if [ -n "$git_version" ]; then
+  major=${git_version%%.*}
+  rest=${git_version#*.}
+  minor=${rest%%.*}
+  case "$major:$minor" in
+  *[!0-9:]* | :) ;;
+  *)
+    if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 54 ]; }; then
+      warn "git $git_version ignores config hooks (needs 2.54); only the forge guards pushes"
+    fi
+    ;;
+  esac
+fi
+
 # One agent account's identity and signing key. With no key the signing key is
 # cleared rather than left alone: the file this ends up included next to is the
 # human's config, and a leftover value there would sign agent commits with the
@@ -205,8 +228,15 @@ fi
     '[credential "https://github.com"]' \
     '	helper =' \
     "	helper = $visible/git-credential-github" \
-    '[core]' \
-    "	hooksPath = $visible/hooks"
+    '[hook "agent-push-guard"]' \
+    '	event = pre-push' \
+    "	command = $visible/hooks/push-guard"
+  if [ -n "$human_name" ] && [ -n "$human_email" ]; then
+    printf '%s\n' \
+      '[hook "agent-coauthor"]' \
+      '	event = prepare-commit-msg' \
+      "	command = $visible/hooks/coauthor-trailer"
+  fi
   if [ -n "$gpg_program" ]; then
     printf '%s\n' '[gpg]' "	program = $gpg_program"
   fi
@@ -223,39 +253,80 @@ fi
   fi
 } >"$out/gitconfig"
 
-# The guard that keeps an agent off every branch but its own. git reads stdin as
-# "<local ref> <local oid> <remote ref> <remote oid>" lines, so buffer it: the
-# repository's own hook gets the same list afterwards.
-cat >"$out/hooks/pre-push" <<'EOF'
+# The early guard. git runs config hooks before the repository's own pre-push
+# hook, so this never chains to it. It reads the same stdin lines:
+# "<local ref> <local oid> <remote ref> <remote oid>".
+cat >"$out/hooks/push-guard" <<'EOF'
 #!/bin/sh
-# Written by bin/agent-git-wiring. An agent publishes only agent/* branches;
-# the default branch and other people's branches are the human's to push.
+# Written by bin/agent-git-wiring. An agent may push any branch except the
+# protected ones, and never deletes a ref or moves a tag. A non-fast-forward
+# push passes only when the remote tip is the one the agent last fetched,
+# which is what --force-with-lease checks. The forge applies the same rules.
 set -u
-refs=$(mktemp "${TMPDIR:-/tmp}/agent-pre-push.XXXXXX") || exit 1
-trap 'rm -f "$refs"' EXIT
-cat >"$refs"
+remote=${1:-}
+# A deletion or a new remote ref shows as an all-zero oid: 40 zeros, or 64 in
+# a SHA-256 repository.
+is_zero() {
+  case "$1" in
+  *[!0]*) return 1 ;;
+  esac
+}
+default_branch=""
+default_ref=$(git symbolic-ref --quiet "refs/remotes/$remote/HEAD" 2>/dev/null) || default_ref=""
+case "$default_ref" in
+"refs/remotes/$remote/"*) default_branch=${default_ref#"refs/remotes/$remote/"} ;;
+esac
 status=0
-while read -r local_ref local_oid remote_ref remote_oid; do
+refuse() {
+  printf 'refusing to push %s: %s\n' "$1" "$2" >&2
+  status=1
+}
+while read -r local_ref local_oid remote_ref remote_oid || [ -n "$local_ref" ]; do
   [ -n "$remote_ref" ] || continue
   case "$remote_ref" in
-  refs/heads/agent/*) continue ;;
+  refs/tags/*)
+    refuse "$remote_ref" 'only a human pushes tags'
+    continue
+    ;;
   esac
-  printf 'refusing to push %s: an agent pushes only to refs/heads/agent/*\n' "$remote_ref" >&2
-  status=1
-done <"$refs"
-if [ "$status" -ne 0 ]; then
-  printf 'Cut an agent/<topic> branch and push that instead.\n' >&2
-  exit 1
-fi
-# core.hooksPath hid the repository's own pre-push hook from git; run it. The
-# path cannot come from "git rev-parse --git-path": that already applies
-# core.hooksPath and would name this file again.
-own=$(git rev-parse --git-common-dir 2>/dev/null)/hooks/pre-push
-if [ -x "$own" ] && ! [ "$own" -ef "$0" ]; then
-  exec "$own" "$@" <"$refs"
-fi
+  if is_zero "$local_oid"; then
+    refuse "$remote_ref" 'only a human deletes a remote ref'
+    continue
+  fi
+  branch=""
+  case "$remote_ref" in
+  refs/heads/*) branch=${remote_ref#refs/heads/} ;;
+  esac
+  if [ -n "$branch" ]; then
+    case "$branch" in
+    main | master | develop | release/*)
+      refuse "$remote_ref" 'protected branch; push a feat/<topic> or fix/<topic> branch and open a pull request'
+      continue
+      ;;
+    esac
+    if [ -n "$default_branch" ] && [ "$branch" = "$default_branch" ]; then
+      refuse "$remote_ref" 'the default branch; push a feat/<topic> or fix/<topic> branch and open a pull request'
+      continue
+    fi
+  fi
+  if ! is_zero "$remote_oid" &&
+    ! git merge-base --is-ancestor "$remote_oid" "$local_oid" 2>/dev/null; then
+    tracked=""
+    if [ -n "$branch" ]; then
+      tracked=$(git rev-parse --verify --quiet "refs/remotes/$remote/$branch" 2>/dev/null) || tracked=""
+    fi
+    if [ "$tracked" != "$remote_oid" ]; then
+      refuse "$remote_ref" 'not a fast-forward, and the remote tip was never fetched; fetch and rebase first'
+      continue
+    fi
+  fi
+done
+exit "$status"
 EOF
-chmod 755 "$out/hooks/pre-push"
+chmod 755 "$out/hooks/push-guard"
+
+# A rerun over an old out dir must not leave hooks from the hooksPath version.
+rm -f "$out/hooks/pre-push" "$out/hooks/prepare-commit-msg"
 
 # The agent's commits credit the human as co-author, whose contributions the
 # squash merge otherwise loses.
@@ -263,7 +334,7 @@ if [ -n "$human_name" ] && [ -n "$human_email" ]; then
   # Single quotes cannot appear raw inside the hook's assignments.
   q_name=$(printf '%s' "$human_name" | sed "s/'/'\\\\''/g")
   q_email=$(printf '%s' "$human_email" | sed "s/'/'\\\\''/g")
-  cat >"$out/hooks/prepare-commit-msg" <<EOF
+  cat >"$out/hooks/coauthor-trailer" <<EOF
 #!/bin/sh
 # Written by bin/agent-git-wiring. Appends the human co-author trailer unless
 # the message already carries it.
@@ -274,7 +345,7 @@ human_email='$q_email'
 grep -qF "Co-authored-by: \$human_name <\$human_email>" "\$msg_file" && exit 0
 printf '\nCo-authored-by: %s <%s>\n' "\$human_name" "\$human_email" >>"\$msg_file"
 EOF
-  chmod 755 "$out/hooks/prepare-commit-msg"
+  chmod 755 "$out/hooks/coauthor-trailer"
 else
-  rm -f "$out/hooks/prepare-commit-msg"
+  rm -f "$out/hooks/coauthor-trailer"
 fi

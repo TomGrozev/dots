@@ -159,21 +159,25 @@ bash:
       approval: deny
     - match: "*gh pr review*--approve*"
       approval: deny
-    # --- Git push: the pre-push hook guards the destination ---
-    # A pre-push hook in the global core.hooksPath refuses every pushed remote ref
-    # but refs/heads/agent/*, and repo-protect applies the same rule at the forge.
-    # A glob cannot say "any ref except agent/*", so no rule here tries: a push
-    # falls through to the blanket allow at the end, which is what an unattended
-    # run needs. These rules close the ways around the hook. `--no-verify` skips
-    # it (the glob has no `git` prefix, so `git -C repo push --no-verify` matches
-    # too); `git -c core.hooksPath=...` and `git config core.hooksPath ...` move
-    # it; GIT_CONFIG_GLOBAL drops the global file that sets it. The list is the
-    # common bypasses, not every one of them.
+    # --- Git push: the config hook warns, the forge is the boundary ---
+    # bin/agent-git-wiring adds a git config hook (agent-push-guard) that refuses
+    # protected branches, tags, deletions and non-fast-forward updates over an
+    # unfetched tip. repo-protect applies the same rules at the forge, which is
+    # the real boundary: an agent may push any branch except the default branch,
+    # main, master, develop, release/** and tags. A push falls through to the
+    # blanket allow at the end, which is what an unattended run needs. These
+    # rules close the common ways around the hook: `--no-verify` skips it (the
+    # glob has no `git` prefix, so `git -C repo push --no-verify` matches too);
+    # `git -c hook.<name>.enabled=false` and `git config hook.<name>.enabled false`
+    # disable a config hook; GIT_CONFIG_GLOBAL drops the global file that sets
+    # it. The list is the common bypasses, not every one of them.
     - match: "*push*--no-verify*"
       approval: deny
-    - match: "*git *core.hooksPath*"
+    - match: "*git *hook.agent-*"
       approval: deny
-    - match: "*git *core.hookspath*"
+    - match: "*git *hook.pre-push.enabled*"
+      approval: deny
+    - match: "*git *hook.prepare-commit-msg.enabled*"
       approval: deny
     - match: "*GIT_CONFIG_GLOBAL=*"
       approval: deny

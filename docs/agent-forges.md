@@ -57,25 +57,27 @@ The old `forgejo/register.sh` is replaced by stages 5 to 8.
 
 ## Protect a repo
 
-Run `bin/repo-protect` in the repo. It detects the forge from the origin remote and sets squash-only merge, requires approvals, and (on Forgejo) adds the agent user as a collaborator. On a private GitHub repo this sets nothing: GitHub Free has no branch protection or rulesets on private repos. The rules in `.omp/skills/land/PR.md` (never merge, never approve) and `.omp/skills/land/COMMIT.md` (push only to `agent/<topic>`) are then the only guard.
+Run `repo-protect` yourself, in the repo (`install.sh` links it into `~/.local/bin`). It needs your own `gh` token, so the agent cannot run it. It detects the forge from the origin remote, adds the agent user as a collaborator, and applies the rulesets: `default-branch` (squash-only merge, required approvals), `protected-branches` (the default branch, `main`, `master`, `develop` and `release/**` take only your writes), and `protected-tags`. On a private GitHub repo this sets nothing: GitHub Free has no branch protection or rulesets on private repos. The `agent-push-guard` hook and the rules in `.omp/skills/land/PR.md` (never merge, never approve) and `.omp/skills/land/COMMIT.md` (the protected refs) are then the only guard.
 
-## Agent branches
+## Protected refs
 
-An agent pushes only to a branch named `agent/<topic>`. It never pushes to the default branch, and it never pushes to a person's branch. The pre-push hook every agent environment installs refuses any other pushed ref, `repo-protect` applies the same rule at the forge, and the rule itself lives in `.omp/skills/land/COMMIT.md`.
+The agent may push any branch except protected refs: the repo's default branch, `main`, `master`, `develop`, `release/**`, and every tag. It never deletes a protected ref. New branches follow the repo's naming convention, by conventional-commit type: `feat/<topic>`, `fix/<topic>`. When asked to update a PR, the agent pushes to that PR's branch.
 
-The prefix is not decoration. It tells `git adopt`, and you reading `git branch`, which commits came from an agent and which branch is safe to rewrite.
+Two guards apply the same rule. The forge is the boundary: the rulesets from `repo-protect` refuse the writes at the server. The config hook `agent-push-guard` refuses the same refs on the client before anything is sent, and lets the repo's own hooks run after it; it needs git 2.54 or later, and on older git the forge is the only guard. Never skip or edit a hook.
 
-## Pushing an agent branch
+Commit authorship marks agent commits: the commits carry the agent's own GPG signature and its `Co-authored-by` trailer, not a branch-name prefix.
 
-Agents publish with `git push -u origin agent/<topic>`, on both forges. The commits carry the agent's own GPG signature, and each forge verifies it against the key registered on the account, GitHub under `github/gnupg`, Forgejo under `forgejo/gnupg`. The branch must be named `agent/<topic>` and be the current branch.
+## Pushing a branch
 
-Nothing is rewritten or forced: if the remote branch holds commits the local branch lacks, git rejects the push, so cut a fresh `agent/<topic>` branch.
+The agent pushes the current branch with `git push -u origin <branch>`, on both forges. The commits carry the agent's own GPG signature, and each forge verifies it against the key registered on the account, GitHub under `github/gnupg`, Forgejo under `forgejo/gnupg`.
+
+Nothing is rewritten or forced. The agent rebases only when asked, and pushes the rebase with `git push --force-with-lease`. If the remote branch holds commits the local branch lacks, git rejects the push, and the agent reports it instead of forcing.
 
 ## Working in a fork
 
 In a fork the agent opens its PR against the fork, never against upstream. Both `gh` and `fj` take the repo explicitly, because a fork clone otherwise resolves to the upstream parent.
 
-1. The agent pushes `agent/<topic>` to the fork and opens a PR against the fork's default branch: `gh pr create -R <owner>/<repo> ...` or `fj -H <host> pr -R origin ...`.
+1. The agent pushes its branch to the fork and opens a PR against the fork's default branch: `gh pr create -R <owner>/<repo> ...` or `fj -H <host> pr -R origin ...`.
 2. You read the PR there.
 3. You run `git adopt <base>` on your own machine, which re-authors the agent commits as yours.
 4. You push the branch to upstream and open the upstream PR yourself.
@@ -84,12 +86,14 @@ Step 4 is the reason for step 3: upstream sees your commits, signed and authored
 
 ## Working on an open PR branch
 
-An agent does not push to a PR branch that is not its own. To answer review comments on your branch, it stacks a PR:
+When the user asks the agent to update a PR, the agent checks out that PR's branch, commits on it, and pushes normally. No stacked PR is needed.
+
+When the agent was not asked to change the branch itself, and only needs to answer review comments, it stacks a PR:
 
 ```sh
-git checkout -b agent/review-fix your-branch
+git checkout -b fix/review-note your-branch
 git commit ...
-gh pr create -R <owner>/<repo> --head agent/review-fix --base your-branch --title ... --body-file ...
+gh pr create -R <owner>/<repo> --head fix/review-note --base your-branch --title ... --body-file ...
 ```
 
 The base is your branch, so the PR shows only the agent's commits. When it is merged into your branch, the commits land there under the agent's name; run `git adopt <base>` on your branch before the upstream PR if those commits should be yours.

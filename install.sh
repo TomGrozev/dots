@@ -209,7 +209,7 @@ bake_agent_pod_git() {
 
   "$DOTFILES_DIR/bin/agent-git-wiring" "${wiring_args[@]}"
   # The global config is the entry point git reads; it pulls in the generated
-  # file, which carries the identity, the credential helper and hooksPath.
+  # file, which carries the identity, the credential helper and the config hooks.
   git config --global --replace-all include.path "$wiring_dir/gitconfig"
   if [ -n "$github_fpr" ]; then
     echo "  Commit signing (GitHub): $github_fpr"
