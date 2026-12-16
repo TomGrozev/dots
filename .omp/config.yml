@@ -219,7 +219,11 @@ bash:
       approval: deny
     - match: "*GIT_SSH_COMMAND=*"
       approval: deny
-    - match: "*GIT_CONFIG_GLOBAL=*"
+    # Every GIT_CONFIG_* variable, not just the assignment: `unset` or `env -u`
+    # GIT_CONFIG_GLOBAL drops the global file that carries the agent identity
+    # and config hooks, and GIT_CONFIG_COUNT/KEY/VALUE or GIT_CONFIG_PARAMETERS
+    # inject `hook.<name>.enabled=false` without a `git -c`.
+    - match: "*GIT_CONFIG*"
       approval: deny
     # Deletion: deny only what cannot be rebuilt. The glob language has no
     # negation and "*rm -rf /*" matched every absolute path, so /tmp cleanup
@@ -327,9 +331,10 @@ bash:
       approval: deny
     # `--no-verify` skips the hook; its glob has no `git` prefix so that
     # `git -C repo push --no-verify` matches too. `git -c hook.<name>.enabled=false`
-    # and `git config hook.<name>.enabled false` disable a config hook;
-    # GIT_CONFIG_GLOBAL, denied above with the credential material, drops the
-    # global file that sets the hooks.
+    # and `git config hook.<name>.enabled false` disable a config hook; the
+    # GIT_CONFIG_* variables, denied above with the credential material, do the
+    # same from the environment. Not every bypass is listed (`HOME=` or `env -i`
+    # also hide the global config): the forge rulesets are the boundary.
     - match: "*push*--no-verify*"
       approval: deny
     - match: "*git *hook.agent-*"

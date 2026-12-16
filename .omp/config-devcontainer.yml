@@ -1,189 +1,22 @@
-# DELTA LAYER — loaded via PI_CONFIG_FILES in addition to ~/.omp/agent/config.yml
-# and deep-merged over it. It only names the keys it changes; everything else is
+# DEVCONTAINER OVERLAY: baked into ~/.omp/agent/config.yml by install.sh when
+# DEVCONTAINER=true, by deep-merging it over config.yml with
+# .omp/merge-config.py. It names only the keys it changes; everything else is
 # inherited from the base config.
 #
-# Arrays REPLACE wholesale (they do not merge): the bash.patterns list below must
-# restate every rule this layer wants, so it carries the full canonical deny list
-# followed by a blanket allow.
-#
-# Threat model in a devcontainer: rootless, disposable filesystem, and critically
-# unattended (no human to answer a prompt). The base config already runs
-# approvalMode: yolo, so this layer names no tool approvals; what it must keep is the
-# command policy below. What is NOT cheap is credential theft: containers
-# routinely see forwarded SSH agents, mounted ~/.aws, and injected tokens, so the
-# credential denies are kept, everywhere, no override.
-#
-# Under approvalMode: yolo omp's built-in critical-command guard is bypassed (rm -rf /,
-# fork bombs, host shutdown, ...), which is why those catastrophic-command denies are
-# restated explicitly here (with leading * to defeat wrapper prefixes like
-# `sudo` or `time`) rather than being inherited from the base config.
+# Threat model in a devcontainer: rootless, disposable filesystem, and
+# unattended (no human to answer a prompt). Credential theft is not cheap:
+# containers routinely see forwarded SSH agents, mounted ~/.aws and injected
+# tokens, so the base config's credential denies apply here unchanged.
 
-bash:
-  patterns:
-    # --- Credential material: deny, everywhere, no override ---
-    - match: "*/.ssh/*"
-      approval: deny
-    - match: "*id_rsa*"
-      approval: deny
-    - match: "*id_ed25519*"
-      approval: deny
-    - match: "*.gnupg*"
-      approval: deny
-    - match: "*.aws/*"
-      approval: deny
-    - match: "*.kube/config*"
-      approval: deny
-    - match: "*.docker/config.json*"
-      approval: deny
-    - match: "*gcloud/*"
-      approval: deny
-    - match: "*/credentials*"
-      approval: deny
-    - match: "*auth.json*"
-      approval: deny
-    - match: "*gh/hosts.yml*"
-      approval: deny
-    - match: "*.password-store*"
-      approval: deny
-    - match: "*Keychains*"
-      approval: deny
-    - match: "*.netrc*"
-      approval: deny
-    - match: "*.git-credentials*"
-      approval: deny
-    - match: "*.npmrc*"
-      approval: deny
-    - match: "*.pypirc*"
-      approval: deny
-    - match: "*.pem*"
-      approval: deny
-    - match: "*.p12*"
-      approval: deny
-    - match: "*.pfx*"
-      approval: deny
-    - match: "*terraform.tfstate*"
-      approval: deny
-    - match: "security find-generic-password*"
-      approval: deny
-    - match: "security dump-keychain*"
-      approval: deny
-    # --- Catastrophic commands: yolo bypasses omp's critical guard, restated here ---
-    # "*rm -rf /*" matched every absolute path, so cleanup in /tmp was denied
-    # too; each protected tree is named instead (2026-12-12).
-    - match: "*rm -rf /"
-      approval: deny
-    - match: "*rm -fr /"
-      approval: deny
-    - match: "*rm -rf --no-preserve-root*"
-      approval: deny
-    - match: "*rm -rf /usr*"
-      approval: deny
-    - match: "*rm -rf /etc*"
-      approval: deny
-    - match: "*rm -rf /bin*"
-      approval: deny
-    - match: "*rm -rf /sbin*"
-      approval: deny
-    - match: "*rm -rf /lib*"
-      approval: deny
-    - match: "*rm -rf /boot*"
-      approval: deny
-    - match: "*rm -rf /dev*"
-      approval: deny
-    - match: "*rm -rf /proc*"
-      approval: deny
-    - match: "*rm -rf /sys*"
-      approval: deny
-    - match: "*rm -rf /root*"
-      approval: deny
-    - match: "*rm -rf /var/lib*"
-      approval: deny
-    - match: "*rm -rf /var/log*"
-      approval: deny
-    - match: "*rm -rf /var"
-      approval: deny
-    - match: "*rm -rf /var/"
-      approval: deny
-    - match: "*rm -rf /opt"
-      approval: deny
-    - match: "*rm -rf /opt/"
-      approval: deny
-    - match: "*rm -rf /srv"
-      approval: deny
-    - match: "*rm -rf /srv/"
-      approval: deny
-    - match: "*rm -rf ~"
-      approval: deny
-    - match: "*rm -rf ~/"
-      approval: deny
-    - match: "*rm -rf $HOME"
-      approval: deny
-    - match: "*rm -rf ${HOME}"
-      approval: deny
-    - match: "*rm -rf /home/user"
-      approval: deny
-    - match: "*rm -rf /home/user/"
-      approval: deny
-    - match: "*rm -rf ~/dots"
-      approval: deny
-    - match: "*rm -rf /home/user/dots"
-      approval: deny
-    - match: "*rm -rf dots"
-      approval: deny
-    - match: "*rm -rf .git"
-      approval: deny
-    - match: "mkfs*"
-      approval: deny
-    - match: "*dd if=* of=/dev/*"
-      approval: deny
-    - match: "diskutil erase*"
-      approval: deny
-    - match: "diskutil partitionDisk*"
-      approval: deny
-    - match: "shutdown*"
-      approval: deny
-    - match: "reboot*"
-      approval: deny
-    - match: "halt*"
-      approval: deny
-    - match: ":(){*"
-      approval: deny
-    # --- No merges: that is the human's sign-off ---
-    # An agent commits as its own identity on a branch and opens a PR; the human
-    # squash-merges it in the web UI, and that merge is the approval.
-    - match: "*gh pr merge*"
-      approval: deny
-    - match: "*fj pr merge*"
-      approval: deny
-    - match: "*gh api*/merge*"
-      approval: deny
-    - match: "*gh pr review*--approve*"
-      approval: deny
-    # --- Git push: the config hook warns, the forge is the boundary ---
-    # bin/agent-git-wiring adds a git config hook (agent-push-guard) that refuses
-    # protected branches, tags, deletions and non-fast-forward updates over an
-    # unfetched tip. repo-protect applies the same rules at the forge, which is
-    # the real boundary: an agent may push any branch except the default branch,
-    # main, master, develop, release/** and tags. A push falls through to the
-    # blanket allow at the end, which is what an unattended run needs. These
-    # rules close the common ways around the hook: `--no-verify` skips it (the
-    # glob has no `git` prefix, so `git -C repo push --no-verify` matches too);
-    # `git -c hook.<name>.enabled=false` and `git config hook.<name>.enabled false`
-    # disable a config hook; GIT_CONFIG_GLOBAL drops the global file that sets
-    # it. The list is the common bypasses, not every one of them.
-    - match: "*push*--no-verify*"
-      approval: deny
-    - match: "*git *hook.agent-*"
-      approval: deny
-    - match: "*git *hook.pre-push.enabled*"
-      approval: deny
-    - match: "*git *hook.prepare-commit-msg.enabled*"
-      approval: deny
-    - match: "*GIT_CONFIG_GLOBAL=*"
-      approval: deny
-    # --- Fallback: everything else in the box just runs ---
-    - match: "*"
-      approval: allow
+# --- bash command policy -------------------------------------------------------
+# The base config's bash.patterns is the single source: its denies apply here
+# as written, and approvalMode: yolo ignores omp's built-in critical-command
+# guard, so they are the only catastrophic guard. Only the base list's `prompt`
+# rules are dropped: nobody answers a prompt, so the call would fail, and the
+# command falls through to the blanket allow instead. `merge:` is read by
+# merge-config.py and never reaches omp.
+merge:
+  dropBashPrompts: true
 
 # --- No self-updating in an image-built container ----------------------------
 # The devcontainers repo rebuilds the image with a new omp, and a container's
