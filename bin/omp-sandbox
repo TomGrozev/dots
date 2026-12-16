@@ -473,10 +473,11 @@ forgejo_agent=$agent_config/forgejo
 # config.json through OMP_AGENT_CONFIG_DIR.
 #
 # ponytail: the GitHub token is readable by the agent. That is deliberate: the
-# account is a plain write collaborator on the repositories it pushes to, the
-# rulesets confine it to agent/**, and only the human can merge a PR, so a
-# leaked token still cannot put a change on the default branch. The upgrade path
-# is a host-side token broker so only a short-lived token crosses in.
+# account is a plain write collaborator on the repositories it pushes to, and
+# the forge rulesets keep it off protected branches and tags, so only the human
+# can merge a PR and a leaked token still cannot put a change on the default
+# branch. The upgrade path is a host-side token broker so only a short-lived
+# token crosses in.
 if [ -d "$agent_config" ]; then
   bwrap_args+=(--ro-bind "$agent_config" "$agent_ro")
   bwrap_args+=(--setenv OMP_AGENT_CONFIG_DIR "$agent_ro")
@@ -612,7 +613,7 @@ cleanup_paths+=("$gitconfig")
   fi
   # Only what is sandbox-specific lives here: the human's ~/.gitconfig for the
   # tooling (aliases, delta, editor). The agent identities, signing keys,
-  # credential helper and hooks are the included wiring file.
+  # credential helper and config hooks are the included wiring file.
   printf '%s\n' \
     '[include]' \
     '	path = ~/.gitconfig' \

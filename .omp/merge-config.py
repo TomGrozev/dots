@@ -3,8 +3,12 @@
 
 Mirrors PI_CONFIG_FILES overlay semantics: dicts merge key-by-key,
 recursively; any other type (including lists) is replaced wholesale by
-the overlay's value - config-devcontainer.yml documents this same
-contract for its own bash.patterns list.
+the overlay's value.
+
+One directive is read here and never written out: an overlay's top-level
+`merge: {dropBashPrompts: true}` keeps the base bash.patterns but drops its
+`prompt` rules, for unattended modes where nobody answers a prompt. It keeps
+one deny list for every mode instead of a copy per overlay that drifts.
 
 Used by install.sh to bake a mode's overlay into config.yml at install time:
 config-devcontainer.yml on devcontainer hosts and config-agent-pod.yml in the
@@ -31,6 +35,11 @@ def deep_merge(base, overlay):
     return overlay
 
 
+def drop_bash_prompts(config):
+    patterns = config.get("bash", {}).get("patterns", [])
+    config["bash"]["patterns"] = [p for p in patterns if p.get("approval") != "prompt"]
+
+
 def main():
     if len(sys.argv) != 4:
         sys.exit(f"usage: {sys.argv[0]} <base.yml> <overlay.yml> <output.yml>")
@@ -40,8 +49,11 @@ def main():
         base = yaml.safe_load(f) or {}
     with open(overlay_path) as f:
         overlay = yaml.safe_load(f) or {}
+    directives = overlay.pop("merge", {})
 
     merged = deep_merge(base, overlay)
+    if directives.get("dropBashPrompts"):
+        drop_bash_prompts(merged)
 
     # out_path is expected to be a symlink into the dotfiles repo (install.sh
     # normally points ~/.omp/agent/config.yml straight at the repo's copy) -

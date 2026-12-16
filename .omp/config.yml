@@ -219,7 +219,11 @@ bash:
       approval: deny
     - match: "*GIT_SSH_COMMAND=*"
       approval: deny
-    - match: "*GIT_CONFIG_GLOBAL=*"
+    # Every GIT_CONFIG_* variable, not just the assignment: `unset` or `env -u`
+    # GIT_CONFIG_GLOBAL drops the global file that carries the agent identity
+    # and config hooks, and GIT_CONFIG_COUNT/KEY/VALUE or GIT_CONFIG_PARAMETERS
+    # inject `hook.<name>.enabled=false` without a `git -c`.
+    - match: "*GIT_CONFIG*"
       approval: deny
     # Deletion: deny only what cannot be rebuilt. The glob language has no
     # negation and "*rm -rf /*" matched every absolute path, so /tmp cleanup
@@ -311,12 +315,12 @@ bash:
       approval: deny
     # --- No merges: the human's sign-off ---
     # Agents commit as their own identity on a branch and open a PR; Tom reviews
-    # and squash-merges it in the web UI, and that merge is his approval. The push
-    # half of that rule lives in the pre-push hook that install.sh puts in the
-    # global core.hooksPath: it refuses every pushed remote ref but
-    # refs/heads/agent/*, and repo-protect applies the same rule at the forge.
-    # A glob cannot say "any ref except agent/*", so none tries; these rules only
-    # close the ways around the hook.
+    # and squash-merges it in the web UI, and that merge is his approval. The
+    # forge rulesets are the real boundary: an agent may push any branch except
+    # the default branch, main, master, develop, release/** and tags.
+    # bin/agent-git-wiring adds git config hooks that warn earlier with the same
+    # rule, and repo-protect applies it at the forge. These rules close the
+    # common ways around the hook.
     - match: "*gh pr merge*"
       approval: deny
     - match: "*fj pr merge*"
@@ -326,24 +330,19 @@ bash:
     - match: "*gh pr review*--approve*"
       approval: deny
     # `--no-verify` skips the hook; its glob has no `git` prefix so that
-    # `git -C repo push --no-verify` matches too. `git -c core.hooksPath=...` and
-    # `git config core.hooksPath ...` move the hook; GIT_CONFIG_GLOBAL, denied
-    # above with the credential material, drops the global file that sets it.
+    # `git -C repo push --no-verify` matches too. `git -c hook.<name>.enabled=false`
+    # and `git config hook.<name>.enabled false` disable a config hook; the
+    # GIT_CONFIG_* variables, denied above with the credential material, do the
+    # same from the environment. Not every bypass is listed (`HOME=` or `env -i`
+    # also hide the global config): the forge rulesets are the boundary.
     - match: "*push*--no-verify*"
       approval: deny
-    - match: "*git *core.hooksPath*"
+    - match: "*git *hook.agent-*"
       approval: deny
-    - match: "*git *core.hookspath*"
+    - match: "*git *hook.pre-push.enabled*"
       approval: deny
-    # --- A push naming an agent/ branch is the workflow's own step ---
-    # The hook checks the destination, so this pair only saves the prompt on the
-    # workflow's own push. Below, every other push still prompts. One destination
-    # per push keeps the allow honest.
-    - match: "*git push*agent/*"
-      approval: allow
-    # `git -C repo push` and `git -c k=v push`, which the plain form misses.
-    - match: "*git -*push*agent/*"
-      approval: allow
+    - match: "*git *hook.prepare-commit-msg.enabled*"
+      approval: deny
     - match: "*sudo *"
       approval: prompt
     - match: "*doas *"

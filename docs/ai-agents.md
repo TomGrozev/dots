@@ -9,8 +9,8 @@ The orchestrator manages agent sessions, roles, and tool integrations.
 - **Configuration**:
   - `.omp/config.yml`: Primary configuration for models, agents, and settings.
   - `.omp/config-agent-pod.yml`: Agent-pod overrides, merged into `config.yml` by `install.sh` under `AGENT_POD=true`.
-  - `.omp/config-devcontainer.yml`: Devcontainer-specific overrides.
-  - `.omp/merge-config.py`: Script to merge the above configurations.
+  - `.omp/config-devcontainer.yml`: Devcontainer overrides, merged the same way under `DEVCONTAINER=true`.
+  - `.omp/merge-config.py`: Script to merge the above configurations. `bash.patterns` lives only in `config.yml`; both overlays set `merge.dropBashPrompts`, which keeps its deny rules and drops its `prompt` rules, since nobody answers a prompt in those modes.
 - **Knowledge Graph**: `mcp.json` defines the Model Context Protocol server connections (e.g., `codebase-memory-mcp`).
 - **Agent Ecosystem**:
   - **Roster**: Defined in the `# Delegation` section of `.omp/AGENTS.md`.

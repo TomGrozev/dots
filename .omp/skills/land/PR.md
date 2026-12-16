@@ -1,11 +1,11 @@
 # PR
 
-PR means a pull request on GitHub or Forgejo. The branch and the commit are `COMMIT.md`'s; this file is the push and the PR. The agent pushes the branch with `git push -u origin agent/<topic>` and opens the PR with the forge's own CLI. Always name the repo: in a fork clone `gh` and `fj` otherwise resolve to the upstream parent.
+PR means a pull request on GitHub or Forgejo. The branch and the commit are `COMMIT.md`'s; this file is the push and the PR. The agent pushes the branch with `git push -u origin <branch>` and opens the PR with the forge's own CLI. Always name the repo: in a fork clone `gh` and `fj` otherwise resolve to the upstream parent.
 
 GitHub:
 
 ```sh
-gh pr create -R <owner>/<repo> --head agent/<topic> --title ... --body-file ...
+gh pr create -R <owner>/<repo> --head <branch> --title ... --body-file ...
 ```
 
 Use `-R <owner>/<repo>` on every call (`gh pr view`, `diff`, `comment --body-file`, `checks`, `list`), and add `--base <branch>` when stacked and `--draft` for a draft.
@@ -13,12 +13,12 @@ Use `-R <owner>/<repo>` on every call (`gh pr view`, `diff`, `comment --body-fil
 Forgejo:
 
 ```sh
-fj -H <forgejo host> pr -R origin create --head agent/<topic> --body-file ... <title>
+fj -H <forgejo host> pr -R origin create --head <branch> --body-file ... <title>
 ```
 
 `-R origin` names the remote whose repo the PR targets, and `-H <host>` keeps fj off github.com. The title is positional; `--base <branch>` stacks, and a draft is a `WIP: ` title prefix. Read with `fj -H <host> pr -R origin view [<n>]` (append `diff` for the patch), `status [<n>]`, and `search` for the list.
 
-The agent never merges and never approves a review. The PR waits for the user, who reviews it and squash-merges it in the web UI. That merge is his sign-off. Note: on a private GitHub repo there is no server-side branch protection (GitHub Free), so the pre-push hook in the agent environment and the merge denies in its bash policy are the guard.
+The agent never merges and never approves a review. The PR waits for the user, who reviews it and squash-merges it in the web UI. That merge is his sign-off. Note: on a private GitHub repo there are no server-side rulesets (GitHub Free), so the config hook `agent-push-guard` (git 2.54 and later) and the merge denies in its bash policy are the guard.
 
 ## Optional r3 pre-review
 
@@ -28,7 +28,7 @@ Before opening the PR, offer one r3 round (hitl work, or afk work with a note th
 
 Opening the PR pushes the branch, which is publishing: it is covered by the ask rule in `.omp/AGENTS.md` § Ask before you act.
 
-Push it with `git push -u origin agent/<topic>`, one branch per push. Commits are signed with the agent's own GPG key on both forges, so they arrive verified; nothing is rewritten. If the remote branch holds commits the local branch lacks, the push is rejected: cut a new `agent/<topic>` branch, never force.
+Push it with `git push -u origin <branch>`, one branch per push. Commits are signed with the agent's own GPG key on both forges, so they arrive verified. The agent rebases only when asked, and pushes the rebase with `git push --force-with-lease`; nothing else is rewritten. If the remote branch holds commits the local branch lacks, git rejects the push: report it, never force.
 
 Open the PR with the command above and write the body in `skill://pr`'s shape; for an existing PR, put the same text in a comment (`gh pr comment -R <owner>/<repo> --body-file ...` or `fj -H <host> pr -R origin comment --body-file ...`). Start with the card, then the reading order as a list of paths, then:
 

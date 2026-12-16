@@ -4,14 +4,14 @@ The branch and the message for every agent commit. `PR.md` covers the push and t
 
 ## Branch
 
-Take a branch named `agent/<topic>`, cut from the current base. That prefix is the only branch the agent pushes to: never the default branch, never a person's branch. The pre-push hook in every agent environment refuses any other pushed ref, and `repo-protect` applies the same rule at the forge.
+Cut a branch from the current base and name it by the repo's convention, by conventional-commit type: `feat/<topic>` or `fix/<topic>`. Push any branch except protected refs: the repo's default branch, `main`, `master`, `develop`, `release/**`, and every tag. Never delete a protected ref, and never commit on the default branch. The forge rulesets from `repo-protect` are the boundary; the config hook `agent-push-guard` (git 2.54 and later) refuses the same refs early and lets the repo's own hooks run after it. Never skip or edit a hook.
 
-Commit on the branch as the agent's own identity; the sandbox config sets it. Never commit on the default branch.
+Commit on the branch as the agent's own identity; the sandbox config sets it.
 
-To change an existing PR branch that someone else owns, branch from it and stack the PR on it:
+When asked to update a PR, push to that PR's branch. To comment on a PR you were not asked to change, branch from it and stack the PR on it:
 
 ```sh
-git checkout -b agent/<topic> <their-branch>
+git checkout -b fix/review-note <their-branch>
 ```
 
 The PR takes `<their-branch>` as its base (`--base` in `PR.md`), which keeps their commits out of the diff. Their branch is never pushed to.
