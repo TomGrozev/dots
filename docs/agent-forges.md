@@ -4,37 +4,54 @@ One-time setup so agents open PRs on GitHub and Forgejo as their own identity. B
 
 ## Config directory
 
-On a host, `~/.config/omp-agent/` holds two `gnupg/` keyring directories:
+Hosts and Coder workspaces use the same path and layout:
 
 ```
 ~/.config/omp-agent/
 ├── config.json                     # ids for both forges
 ├── github/
 │   ├── token                       # classic PAT, one line, chmod 600
-│   └── gnupg/                      # machine account's signing keyring
+│   ├── signing-key.asc             # machine account's armored signing key
+│   └── gnupg/                      # or its signing keyring directory
 └── forgejo/
     ├── ssh-key, ssh-key.pub        # agent SSH key
     ├── known_hosts
-    ├── gnupg/                      # agent signing keyring
+    ├── signing-key.asc             # agent signing key
+    ├── gnupg/                      # or its signing keyring directory
     └── fj/forgejo-cli/keys.json    # fj login token
 ```
 
-A Coder devcontainer mounts the same identity secret read-only and sets
-`OMP_AGENT_CONFIG_DIR` to it. Its flat keys map to files, with armored
-passphrase-less secret keys instead of keyring directories:
+A host may keep each forge's key as a `gnupg/` keyring directory. A Coder
+workspace receives the same directory from Coder user secrets, with the armored
+`signing-key.asc` per forge instead of keyring directories. `bin/omp-sandbox`
+accepts either form: it copies a `gnupg/` directory into its temp keyring when
+present, or imports the matching `signing-key.asc`.
 
-```
-config.json
-github/token
-github/signing-key.asc
-forgejo/signing-key.asc
-forgejo/ssh-key
-forgejo/known_hosts
-forgejo/fj/forgejo-cli/keys.json
+The two forges keep separate signing keys because each key's UID carries that
+account's own commit email and each key is already registered on its account.
+
+### Coder workspace secrets
+
+On a Coder workspace, store the seven files as Coder user secrets. Run these
+commands once on the host that holds `~/.config/omp-agent/`, logged in to
+Coder, then restart the workspace to pick up changes. Coder writes each file at
+the same path in the workspace home and never deletes old secret files when you
+update or remove one. The signing keys leave the host keyrings as armored
+exports, so nothing extra is written to disk.
+
+```sh
+d=~/.config/omp-agent
+put() { coder secret create "omp-agent-$1" --file "~/.config/omp-agent/$2"; }
+put config        config.json                       < $d/config.json
+put github-token  github/token                      < $d/github/token
+put github-key    github/signing-key.asc            < <(gpg --homedir $d/github/gnupg --armor --export-secret-keys)
+put forgejo-key   forgejo/signing-key.asc           < <(gpg --homedir $d/forgejo/gnupg --armor --export-secret-keys)
+put forgejo-ssh   forgejo/ssh-key                   < $d/forgejo/ssh-key
+put forgejo-hosts forgejo/known_hosts               < $d/forgejo/known_hosts
+put forgejo-fj    forgejo/fj/forgejo-cli/keys.json  < $d/forgejo/fj/forgejo-cli/keys.json
 ```
 
-`bin/omp-sandbox` accepts both layouts: it copies a `gnupg/` directory into its
-temp keyring when present, or imports the matching `signing-key.asc`.
+Use `coder secret update omp-agent-<name>` with the same input after rotating a key.
 
 `config.json` records who owns each identity. Angle brackets are placeholders, and `id` is a JSON number:
 
@@ -59,7 +76,7 @@ The commit email is `<id>+<user>@users.noreply.github.com`, which links the comm
 `bin/omp-sandbox` is installed as `~/.local/bin/omp` on plain Linux hosts and in Coder devcontainers, running omp as the agent identity:
 
 - **Plain Linux host**: omp runs inside a bubblewrap sandbox, with the agent keyring copied/imported into the sandbox and the human keyring, SSH agent and `~/.config/gh` out of reach.
-- **Coder devcontainer**: the pod's seccomp/capability policy blocks user namespaces, so the wrapper does not use bubblewrap. It launches only the omp process tree with a per-launch agent environment: a temp `GNUPGHOME` built from the mounted secret, a generated `GIT_CONFIG_GLOBAL` including human `~/.gitconfig` plus agent wiring, the agent `GH_TOKEN`/gh config, and an `fj` shim using the agent login. Interactive shells and their files are untouched; missing or invalid config falls back to `omp-agent` with signing off, never the human identity.
+- **Coder devcontainer**: the pod's seccomp/capability policy blocks user namespaces, so the wrapper does not use bubblewrap. It launches only the omp process tree with a per-launch agent environment: a temp `GNUPGHOME` built from `~/.config/omp-agent` (populated from Coder user secrets), a generated `GIT_CONFIG_GLOBAL` including human `~/.gitconfig` plus agent wiring, the agent `GH_TOKEN`/gh config, and an `fj` shim using the agent login. Interactive shells and their files are untouched; missing or invalid config falls back to `omp-agent` with signing off, never the human identity.
 
 In a devcontainer the interactive shell outside omp keeps the human identity. `coder ssh -A -G <workspace>` forwards the human's SSH agent and GPG for signing there; omp started through `omp-sandbox` still uses only the agent identity and does not see that forwarded agent.
 

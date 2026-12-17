@@ -1244,8 +1244,8 @@ fi
 
 # --- Install the sandboxed omp wrapper (Linux hosts and devcontainers) ---
 # The wrapper runs omp as the sandboxed agent identity on plain Linux hosts and
-# in Coder devcontainers, which mount the agent identity secret read-only and
-# set OMP_AGENT_CONFIG_DIR. The agent pod stays excluded: it runs headless omp
+# in Coder devcontainers, which get ~/.config/omp-agent from Coder user secrets.
+# The agent pod stays excluded: it runs headless omp
 # with a baked identity and an image-owned toolchain. The wrapper owns
 # ~/.local/bin/omp itself; an excluded environment leaves a real or
 # image-provided omp there and only removes a symlink that points back at this
