@@ -8,9 +8,9 @@ set -e
 DOTFILES_DIR="$(cd "$(dirname "$0")" && pwd)"
 ZSH_CUSTOM="${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}"
 LOCAL_BIN="$HOME/.local/bin"
-# The real omp binary lives outside ~/.local/bin: on a plain host that path is
-# the sandbox wrapper symlink, so every install step addresses the binary
-# directly. `omp update` rewrites this tree in place.
+# The real omp binary lives outside ~/.local/bin: on a Linux host or
+# devcontainer that path is the sandbox wrapper symlink, so every install step
+# addresses the binary directly. `omp update` rewrites this tree in place.
 OMP_REAL="$HOME/.local/lib/omp/omp"
 OMP_AGENT_DIR="$HOME/.omp/agent"
 
@@ -66,6 +66,28 @@ link_entry() {
   fi
   ln -sfn "$source" "$target"
   echo "  Linked $label"
+}
+
+# Print the first real omp on PATH, skipping this repo's sandbox wrapper
+# (bin/omp-sandbox, which ~/.local/bin/omp symlinks to on Linux hosts and
+# devcontainers). Empty and nonzero when only the wrapper is present.
+find_omp_binary() {
+  local old_ifs=$IFS dir candidate target
+  IFS=:
+  for dir in $PATH; do
+    [ -n "$dir" ] || dir=.
+    candidate="$dir/omp"
+    [ -x "$candidate" ] && [ ! -d "$candidate" ] || continue
+    target=$(readlink -f "$candidate" 2>/dev/null) || target=""
+    if [ "$target" = "$DOTFILES_DIR/bin/omp-sandbox" ]; then
+      continue
+    fi
+    IFS=$old_ifs
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  IFS=$old_ifs
+  return 1
 }
 
 # Print one string field of a JSON file by dotted path, e.g. github.user (empty
@@ -1169,13 +1191,14 @@ ln -sfn "$DOTFILES_DIR/.cc-safety-net/policy.json" "$CCSN_DIR/policy.json"
 echo "  Linked ~/.cc-safety-net/policy.json"
 
 # --- Install or update omp (Linux) ---
-# The binary install.sh manages lives at $OMP_REAL, outside ~/.local/bin: on a
-# plain host ~/.local/bin/omp is the sandbox wrapper symlink, so the two roles
-# need separate paths. An older install kept the binary at ~/.local/bin/omp, so
-# a real file there is migrated once. A host whose omp comes from an image or
-# the OS keeps that binary untouched. `omp update` patches $OMP_REAL in place,
-# so a re-run keeps it current instead of leaving it at the version that first
-# ran. The update is best effort: a failure warns and the rest of the install
+# The binary install.sh manages lives at $OMP_REAL, outside ~/.local/bin: on
+# Linux hosts and devcontainers ~/.local/bin/omp is the sandbox wrapper symlink,
+# so the two roles need separate paths. An older install kept the binary at
+# ~/.local/bin/omp, so a real file there is migrated once. A host whose omp
+# comes from an image or the OS keeps that binary untouched. `omp update`
+# patches $OMP_REAL in place, so a re-run keeps it current instead of leaving
+# it at the version that first ran. The update is best effort: a failure warns
+# and the rest of the install
 # continues, because the binary that is already there still works.
 if [ "$UNAME_OS" = "linux" ]; then
   if [ -x "$OMP_REAL" ]; then
@@ -1195,8 +1218,8 @@ if [ "$UNAME_OS" = "linux" ]; then
     PATH="$(dirname "$OMP_REAL"):$PATH" "$OMP_REAL" update ||
       echo "  WARNING: omp update failed; run it again once the network is reachable"
   else
-    omp_elsewhere="$(command -v omp 2>/dev/null || true)"
-    if [ -n "$omp_elsewhere" ] && [ "$(readlink -f "$omp_elsewhere" 2>/dev/null)" != "$DOTFILES_DIR/bin/omp-sandbox" ]; then
+    omp_elsewhere="$(find_omp_binary || true)"
+    if [ -n "$omp_elsewhere" ]; then
       echo ""
       echo "  Leaving $omp_elsewhere alone: not installed by this script, managed outside ~/.local/lib/omp"
     else
@@ -1219,21 +1242,21 @@ if [ "$UNAME_OS" = "linux" ]; then
   fi
 fi
 
-# --- Install the sandboxed omp wrapper (plain Linux hosts only) ---
-# The wrapper is for a host where omp talks to real user credentials. A
-# devcontainer and the agent pod are already containment boundaries whose image
-# owns the toolchain, so a nested bwrap would only hide the mounts the image
-# provides. Host-only is the same AGENT_POD/DEVCONTAINER split used by the
-# desktop and self-install blocks above. The wrapper owns ~/.local/bin/omp
-# itself; excluded environments leave a real or image-provided omp there and
-# only remove a symlink that points back at this repo's wrapper.
+# --- Install the sandboxed omp wrapper (Linux hosts and devcontainers) ---
+# The wrapper runs omp as the sandboxed agent identity on plain Linux hosts and
+# in Coder devcontainers, which mount the agent identity secret read-only and
+# set OMP_AGENT_CONFIG_DIR. The agent pod stays excluded: it runs headless omp
+# with a baked identity and an image-owned toolchain. The wrapper owns
+# ~/.local/bin/omp itself; an excluded environment leaves a real or
+# image-provided omp there and only removes a symlink that points back at this
+# repo's wrapper.
 #
 # Older installs used ~/.local/bin/sandbox/omp; remove that directory so PATH
 # and `command -v omp` match the new layout.
 rm -f "$LOCAL_BIN/sandbox/omp"
 rmdir "$LOCAL_BIN/sandbox" 2>/dev/null || true
 
-if [ "$UNAME_OS" = "linux" ] && [ "$AGENT_POD" != "true" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
+if [ "$UNAME_OS" = "linux" ] && [ "$AGENT_POD" != "true" ]; then
   if [ -x "$OMP_REAL" ] && [ -f "$LOCAL_BIN/omp" ] && [ ! -L "$LOCAL_BIN/omp" ]; then
     rm -f "$LOCAL_BIN/omp"
   fi
@@ -1241,7 +1264,7 @@ if [ "$UNAME_OS" = "linux" ] && [ "$AGENT_POD" != "true" ] && [ "${DEVCONTAINER:
 else
   if [ -L "$LOCAL_BIN/omp" ] && [ "$(readlink -f "$LOCAL_BIN/omp" 2>/dev/null)" = "$DOTFILES_DIR/bin/omp-sandbox" ]; then
     rm -f "$LOCAL_BIN/omp"
-    echo "  Removed ~/.local/bin/omp (sandbox wrapper is plain-host only)"
+    echo "  Removed ~/.local/bin/omp (sandbox wrapper is not used here)"
   fi
 fi
 
@@ -1291,8 +1314,8 @@ OMP_BIN=""
 if [ -x "$OMP_REAL" ]; then
   OMP_BIN="$OMP_REAL"
 else
-  omp_candidate="$(command -v omp 2>/dev/null || true)"
-  if [ -n "$omp_candidate" ] && [ "$(readlink -f "$omp_candidate" 2>/dev/null)" != "$DOTFILES_DIR/bin/omp-sandbox" ]; then
+  omp_candidate="$(find_omp_binary || true)"
+  if [ -n "$omp_candidate" ]; then
     OMP_BIN="$omp_candidate"
   fi
 fi

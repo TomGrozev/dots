@@ -1,30 +1,39 @@
 #!/usr/bin/env bash
 
-# omp-sandbox: run omp inside a bubblewrap sandbox.
+# omp-sandbox: run omp with the agent identity rather than the human's.
+#
+# On a plain Linux host this is a bubblewrap sandbox. In a Coder devcontainer
+# (DEVCONTAINER=true) the pod's seccomp/capability policy blocks user
+# namespaces, so bwrap cannot start; the container is the boundary there and
+# this script instead launches only the omp process tree with a per-launch
+# agent environment (temp GNUPGHOME, GIT_CONFIG_GLOBAL, gh config, PATH shims),
+# leaving the interactive human shell untouched.
 #
 # The goal is credential isolation, not a full jail. The agent commits and
 # pushes as its own bot identity on a branch and opens a pull request; merging
-# that PR in the GitHub or Forgejo web UI is the human's sign-off. So the
-# sandbox holds no key that could sign as the human, no writable human keyring,
-# no D-Bus session bus, no SSH agent, no ~/.config/gh and no token for any
-# account but the agent's own.
+# that PR in the GitHub or Forgejo web UI is the human's sign-off. So neither
+# mode holds a key that could sign as the human, no writable human keyring, no
+# D-Bus session bus, no SSH agent, no ~/.config/gh and no token for any account
+# but the agent's own.
 #
 # Writable trees are a narrow allowlist: agent state (sessions, logs, memory
 # databases) under ~/.omp/agent plus ~/.omp/{logs,cache,debug,wt} and the
 # snap-compaction ledger, toolchain caches
 # (~/.cache/{uv,pip,bun,go-build,ms-playwright,omp}, ~/.bun/install/cache,
 # ~/.cargo/registry and ~/.cargo/git), and the projects the agent works in
-# (~/Projects, ~/go, ~/.config/r3, ~/.local run-time state). Everything the
-# host later executes is read-only: ~/dots (bin, install.sh, .omp/extensions),
-# ~/.omp/{run,update,plugins,extensions}, ~/.bun/bin, ~/.cargo/bin,
-# ~/.asdf/shims, ~/.local (the omp binary and this wrapper), and the host
-# auto-update state ~/.cache/omp/update-* (masked with /dev/null so a sandbox
-# cannot forge the stamp). Mounts are applied in order, so a later read-only
-# bind always shadows an earlier writable one.
+# (~/Projects, ~/go, ~/.config/r3, ~/.local run-time state).
+# Everything the host later executes is read-only: the dots checkout (bin,
+# install.sh, .omp/extensions), ~/.omp/{run,update,plugins,extensions},
+# ~/.bun/bin, ~/.cargo/bin, ~/.asdf/shims, ~/.local (the omp binary and this
+# wrapper), and the host auto-update state ~/.cache/omp/update-* (masked with
+# /dev/null so a sandbox cannot forge the stamp). Mounts are applied in order,
+# so a later read-only bind always shadows an earlier writable one.
 #
-# ~/dots is read-only inside the sandbox, because it holds the wrapper and the
-# host-executed install script. Set OMP_SANDBOX_DOTS_RW=1 to develop the
-# dotfiles from inside the sandbox; only then is ~/dots bound writable.
+# The dots checkout is ~/dots on a host and ~/.config/coderv2/dotfiles in a
+# Coder devcontainer (derived from this script's path). It is read-only inside
+# the sandbox, because it holds the wrapper and the host-executed install
+# script. Set OMP_SANDBOX_DOTS_RW=1 to develop the dotfiles from inside the
+# sandbox; only then is it bound writable.
 #
 # ~/.omp/plugins is read-only for the same reason: a plugin is code omp loads.
 # Set OMP_SANDBOX_PLUGINS_RW=1 for the command that manages them
@@ -32,36 +41,49 @@
 # writable. Without it those commands fail as "npm uninstall failed", because
 # the manager swallows bun's stderr.
 #
-# Git identity: the home is a tmpfs, so the agent's global git config is
-# generated per launch and bound at a fixed path (GIT_CONFIG_GLOBAL). It
+# Git identity: the agent's global git config is generated per launch and
+# selected with GIT_CONFIG_GLOBAL (bound at a fixed path in the host sandbox,
+# a temp file in a devcontainer). It
 # includes the human ~/.gitconfig for the tooling (delta, editor, aliases) and
 # then overrides every identity key: the GitHub agent account for github.com,
 # the Forgejo agent account for the Forgejo host (selected by an includeIf on
 # the remote URL). Human signing is off everywhere; each forge's commits are
 # signed with that account's own key from
-# ~/.config/omp-agent/{github,forgejo}/gnupg, copied into the sandbox so the
+# ~/.config/omp-agent/{github,forgejo}/gnupg (or the mounted secret layout's
+# {github,forgejo}/signing-key.asc), copied/imported into the sandbox so the
 # host keyrings stay untouched. GitHub authenticates with the static token in
 # ~/.config/omp-agent/github/token; Forgejo with its ssh key.
 #
 # Both forges' credentials and identities come from one file,
-# ~/.config/omp-agent/config.json. The whole directory is bound read-only at
-# /run/omp-agent and named by OMP_AGENT_CONFIG_DIR, so the tools inside read the
-# same config the host does without knowing this path.
+# ~/.config/omp-agent/config.json (override with OMP_AGENT_CONFIG_DIR). The
+# whole directory is bound read-only at /run/omp-agent and named by
+# OMP_AGENT_CONFIG_DIR, so the tools inside read the same config the host does
+# without knowing this path. A devcontainer mounts the agent identity secret
+# here read-only and sets OMP_AGENT_CONFIG_DIR to it.
 #
-# Shells: an interactive shell inside the sandbox sources .zshrc, so it needs
-# the oh-my-zsh tree (read-only: plugin updates belong to the host) and
+# Shells: an interactive shell inside the host sandbox sources .zshrc, so it
+# needs the oh-my-zsh tree (read-only: plugin updates belong to the host) and
 # writable run-time state under ~/.local, which is read-only as a whole. The
-# login keyring, ~/.config/gh and the SSH agent stay out of reach.
+# login keyring, ~/.config/gh and the SSH agent stay out of reach. In a
+# devcontainer, shells outside omp are normal human shells; only omp's process
+# tree gets the agent environment above.
 #
 # Escape hatch: OMP_NO_SANDBOX=1 runs the real omp with the caller's env.
-# `omp update` bypasses the sandbox for that invocation only, because it
-# rewrites ~/.local/lib/omp (read-only inside). omp's own update.auto cannot
-# write that tree either, so the wrapper runs a detached host-side `omp update`
-# at most once per OMP_UPDATE_INTERVAL seconds (default 86400; 0 disables).
+# On a plain host `omp update` bypasses the sandbox for that invocation only,
+# because it rewrites ~/.local/lib/omp (read-only inside); the devcontainer
+# image rebuild owns omp there, so update is not bypassed and the host-side
+# auto-update is skipped. omp's own update.auto cannot write that tree either,
+# so on a host the wrapper runs a detached host-side `omp update` at most once
+# per OMP_UPDATE_INTERVAL seconds (default 86400; 0 disables).
 # OMP_SANDBOX_BWRAP overrides the bwrap path; any setup failure fails closed
 # and never starts omp unsandboxed.
-# Debug hook: OMP_SANDBOX_EXEC='command' runs that command inside the sandbox
-# instead of omp (used to probe the sandbox).
+# Debug hook: OMP_SANDBOX_EXEC='command' runs that command with the agent
+# environment instead of omp (used to probe the sandbox or devcontainer mode).
+#
+# An interactive human shell (outside omp) keeps the human identity, SSH agent
+# and GPG. `coder ssh -A -G <workspace>` forwards the human's SSH and GPG for
+# signing there; omp started through this wrapper still uses the agent's own
+# identity.
 #
 # Runs on bash 4+ (Linux only; macOS has no bubblewrap).
 
@@ -82,6 +104,8 @@ script_path=$(readlink -f "$0") || {
   warn "cannot resolve own path"
   exit 1
 }
+# ~/dots on a host, ~/.config/coderv2/dotfiles in a Coder devcontainer.
+dots_dir=$(dirname "$(dirname "$script_path")")
 
 # The real binary is installed outside ~/.local/bin, because ~/.local/bin/omp
 # is the wrapper symlink on a plain host. Fall back to a PATH scan for images
@@ -115,7 +139,7 @@ fi
 # `omp` on PATH; ~/.local/bin/omp is this wrapper symlink, which resolves to a
 # shebang script, so the updater refuses it. Point PATH at the real binary's
 # directory for this run so the updater replaces the binary, not the wrapper.
-if [ "${1:-}" = "update" ]; then
+if [ "${1:-}" = "update" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
   warn "omp update runs outside the sandbox (it rewrites ~/.local/lib/omp)"
   PATH="$(dirname "$real_omp"):$PATH" exec "$real_omp" "$@"
 fi
@@ -130,7 +154,7 @@ fi
 # binary is the fallback whenever the file does not name the key.
 update_auto_enabled() {
   local file value
-  for file in "$HOME/.omp/config.yml" "$HOME/.omp/agent/config.yml" "$HOME/dots/.omp/config.yml"; do
+  for file in "$HOME/.omp/config.yml" "$HOME/.omp/agent/config.yml" "$dots_dir/.omp/config.yml"; do
     [ -r "$file" ] || continue
     value=$(awk '
       /^[[:space:]]*update:[[:space:]]*$/ { in_update = 1; next }
@@ -189,21 +213,11 @@ omp_host_update() {
   fi
 }
 
-if [ -z "${OMP_SANDBOX:-}" ] && [ -z "${OMP_SANDBOX_EXEC:-}" ]; then
+# The devcontainer image owns omp (it rebuilds it), so there is no host-side
+# update to run there. OMP_SANDBOX and OMP_SANDBOX_EXEC are re-entry/probe runs.
+if [ -z "${OMP_SANDBOX:-}" ] && [ -z "${OMP_SANDBOX_EXEC:-}" ] &&
+  [ "${DEVCONTAINER:-}" != "true" ]; then
   omp_host_update
-fi
-
-bwrap_bin=${OMP_SANDBOX_BWRAP:-}
-if [ -z "$bwrap_bin" ]; then
-  bwrap_bin=$(command -v bwrap 2>/dev/null) || bwrap_bin=""
-  if [ -z "$bwrap_bin" ] && [ -x /usr/sbin/bwrap ]; then
-    bwrap_bin=/usr/sbin/bwrap
-  fi
-fi
-if [ -z "$bwrap_bin" ] || [ ! -x "$bwrap_bin" ]; then
-  warn "bubblewrap is required but was not found/executable (${OMP_SANDBOX_BWRAP:-bwrap})"
-  warn "refusing to run omp unsandboxed; set OMP_NO_SANDBOX=1 to run it directly"
-  exit 126
 fi
 
 home_dir=$HOME
@@ -228,23 +242,44 @@ agent_ro=/run/omp-agent
 gh_owner=""
 gh_user=""
 gh_email=""
-gh_signing_key=""
 fj_host=""
 fj_ssh_host=""
 fj_user=""
 fj_email=""
-agent_fields=""
+agent_fields=()
 if [ -r "$agent_config/config.json" ] && command -v jq >/dev/null 2>&1; then
-  agent_fields=$(jq -r '
+  mapfile -t agent_fields < <(jq -r '
     (.github // {}) as $g | (.forgejo // {}) as $f
-    | [($g.owner // ""), ($g.user // ""), ($g.email // ""),
-       ($g.signingKey // ""),
-       ($f.host // ""), ($f.sshHost // ""), ($f.user // ""), ($f.email // "")]
-    | @tsv
-  ' "$agent_config/config.json" 2>/dev/null) || agent_fields=""
+    | ($g.owner // ""), ($g.user // ""), ($g.email // ""),
+      ($f.host // ""), ($f.sshHost // ""), ($f.user // ""), ($f.email // "")
+  ' "$agent_config/config.json" 2>/dev/null) || agent_fields=()
 fi
-IFS=$'\t' read -r gh_owner gh_user gh_email gh_signing_key \
-  fj_host fj_ssh_host fj_user fj_email <<<"$agent_fields"
+gh_owner=${agent_fields[0]:-}
+gh_user=${agent_fields[1]:-}
+gh_email=${agent_fields[2]:-}
+fj_host=${agent_fields[3]:-}
+fj_ssh_host=${agent_fields[4]:-}
+fj_user=${agent_fields[5]:-}
+fj_email=${agent_fields[6]:-}
+
+# GitHub's agent account: the identity, plus its own keyring when one is
+# configured. The account name and email are the commit attribution (the
+# noreply address GitHub accepts for it). Without a config or section, fall
+# back to the agent attribution and unsigned commits, never the human's.
+resolve_agent_identity() {
+  if [ -z "$gh_user" ]; then
+    gh_user=omp-agent
+    gh_email=omp-agent@invalid
+    warn "no github.user in $agent_config/config.json; commits use $gh_user <$gh_email>"
+  elif [ -z "$gh_email" ]; then
+    gh_email=$gh_user@invalid
+    warn "no github.email in $agent_config/config.json; commits use $gh_email"
+  fi
+  if [ -n "$fj_user" ] && [ -z "$fj_email" ]; then
+    fj_email=$fj_user@invalid
+    warn "no Forgejo agent email in $agent_config/config.json; commits there use $fj_email"
+  fi
+}
 
 cleanup_paths=()
 cleanup() {
@@ -258,10 +293,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-# A SIGKILLed sandbox leaves its /tmp directories behind. Reap the ones whose
+# A SIGKILLed wrapper leaves its /tmp directories behind. Reap the ones whose
 # owner pid is gone and that are over a day old; the names carry the pid so no
-# extra marker file is needed inside the GPG homes. Live sandboxes are kept
-# even when old.
+# extra marker file is needed inside the GPG homes. Live runs are kept even when
+# old.
 sweep_stale_tmp() {
   local dir base pid mtime now
   now=$(date +%s)
@@ -279,6 +314,273 @@ sweep_stale_tmp() {
   done
 }
 sweep_stale_tmp
+
+# The first secret key in an agent keyring, which is the key id its commit
+# signatures display.
+first_secret_key() {
+  local homedir=$1 colons
+  [ -d "$homedir" ] || return 0
+  command -v gpg >/dev/null 2>&1 || return 0
+  colons=$(GNUPGHOME=$homedir gpg --list-secret-keys --with-colons 2>/dev/null) || return 0
+  printf '%s\n' "$colons" | awk -F: '/^fpr:/ { print $10; exit }'
+}
+
+# The first key in an armored secret key file, as a mounted secret provides it.
+# The file stays in place; only the temp keyring is written.
+asc_secret_key() {
+  local file=$1 tmp colons
+  [ -r "$file" ] || return 0
+  command -v gpg >/dev/null 2>&1 || return 0
+  # gpg resolves a homedir even for show-only; use a throwaway one so the
+  # probe never creates files in the human keyring.
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gpgshow.XXXXXX") || return 0
+  chmod 700 "$tmp"
+  colons=$(GNUPGHOME=$tmp gpg --batch --with-colons --import-options show-only --import "$file" 2>/dev/null) || colons=""
+  rm -rf -- "$tmp"
+  printf '%s\n' "$colons" | awk -F: '/^fpr:/ { print $10; exit }'
+}
+
+# --- Devcontainer mode (DEVCONTAINER=true) ---------------------------------
+# The Coder workspace pod runs with seccomp RuntimeDefault and all capabilities
+# dropped, so bubblewrap cannot create user namespaces. The container itself is
+# the containment boundary; this mode launches only the omp process tree with
+# the agent identity through environment, GNUPGHOME and a generated git config,
+# leaving the interactive human shell and its keys untouched.
+if [ "${DEVCONTAINER:-}" = "true" ]; then
+  resolve_agent_identity
+  if [ ! -r "$agent_config/config.json" ]; then
+    warn "no agent config at $agent_config/config.json; commits use $gh_user <$gh_email> with signing off"
+  fi
+
+  gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gnupg.XXXXXX") || {
+    warn "cannot create the agent GPG home"
+    exit 1
+  }
+  cleanup_paths+=("$gpg_home")
+  chmod 700 "$gpg_home"
+  agent_wiring=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-git.XXXXXX") || {
+    warn "cannot create the agent git wiring dir"
+    exit 1
+  }
+  cleanup_paths+=("$agent_wiring")
+  shim_dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-bin.XXXXXX") || {
+    warn "cannot create the agent bin shim"
+    exit 1
+  }
+  cleanup_paths+=("$shim_dir")
+  agent_data=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-data.XXXXXX") || {
+    warn "cannot create the agent data dir"
+    exit 1
+  }
+  cleanup_paths+=("$agent_data")
+  gh_config_dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gh.XXXXXX") || {
+    warn "cannot create the agent gh config dir"
+    exit 1
+  }
+  cleanup_paths+=("$gh_config_dir")
+  chmod 700 "$gpg_home" "$agent_data" "$gh_config_dir"
+
+  # Import one forge's armored key into the temp keyring and print its full
+  # fingerprint, matching install.sh pod_import_key.
+  import_asc_key() {
+    local file=$1 fpr
+    [ -r "$file" ] || return 1
+    command -v gpg >/dev/null 2>&1 || return 1
+    fpr=$(asc_secret_key "$file")
+    [ -n "$fpr" ] || return 1
+    gpg --homedir "$gpg_home" --batch --quiet --import "$file" 2>/dev/null || return 1
+    printf '%s\n' "$fpr"
+  }
+
+  forgejo_agent=$agent_config/forgejo
+  gh_gnupg=$agent_config/github/gnupg
+  fj_gnupg=$forgejo_agent/gnupg
+  gh_asc=$agent_config/github/signing-key.asc
+  fj_asc=$forgejo_agent/signing-key.asc
+
+  gh_key=""
+  if [ -d "$gh_gnupg" ]; then
+    cp -a "$gh_gnupg/." "$gpg_home/" || {
+      warn "cannot copy the GitHub GPG keyring"
+      exit 1
+    }
+    gh_key=$(first_secret_key "$gpg_home")
+  elif [ -r "$gh_asc" ]; then
+    gh_key=$(import_asc_key "$gh_asc") || gh_key=""
+  fi
+  if [ -z "$gh_key" ]; then
+    warn "no GitHub signing key at $gh_gnupg or $gh_asc; GitHub commits stay unsigned"
+  fi
+  fj_key=""
+  if [ -d "$fj_gnupg" ]; then
+    fj_key=$(first_secret_key "$fj_gnupg")
+    if command -v gpg >/dev/null 2>&1; then
+      GNUPGHOME=$fj_gnupg gpg --batch --armor --export-secret-keys 2>/dev/null |
+        gpg --homedir "$gpg_home" --batch --import 2>/dev/null || true
+    fi
+  elif [ -r "$fj_asc" ]; then
+    fj_key=$(import_asc_key "$fj_asc") || fj_key=""
+  fi
+  if [ -n "$fj_user" ] && [ -n "$fj_host" ] && [ -z "$fj_key" ]; then
+    warn "no Forgejo signing key at $fj_gnupg or $fj_asc; Forgejo commits stay unsigned"
+  fi
+
+  # ssh rejects a private key that group or others can read; a mounted secret
+  # may be 0444, so stage a 600 copy for the generated ssh config.
+  fj_ssh_key=""
+  if [ -r "$forgejo_agent/ssh-key" ]; then
+    fj_ssh_key=$agent_wiring/forgejo-ssh-key
+    cp -- "$forgejo_agent/ssh-key" "$fj_ssh_key" || {
+      warn "cannot copy the Forgejo SSH key"
+      exit 1
+    }
+    chmod 600 "$fj_ssh_key" || {
+      warn "cannot set permissions on the Forgejo SSH key"
+      exit 1
+    }
+  fi
+
+  wiring_args=(
+    --creds "$agent_config"
+    --creds-source "$agent_config"
+    --out "$agent_wiring"
+    --visible "$agent_wiring"
+    --github-name "$gh_user"
+    --github-email "$gh_email"
+  )
+  [ -n "$gh_key" ] && wiring_args+=(--github-key "$gh_key")
+  if [ -n "$fj_user" ] && [ -n "$fj_host" ]; then
+    wiring_args+=(--forgejo-host "$fj_host" --forgejo-user "$fj_user")
+    [ -n "$fj_ssh_host" ] && wiring_args+=(--forgejo-ssh-host "$fj_ssh_host")
+    [ -n "$fj_email" ] && wiring_args+=(--forgejo-email "$fj_email")
+    [ -n "$fj_key" ] && wiring_args+=(--forgejo-key "$fj_key")
+    [ -n "$fj_ssh_key" ] && wiring_args+=(--forgejo-ssh-key "$fj_ssh_key")
+  fi
+  "$(dirname "$script_path")/agent-git-wiring" "${wiring_args[@]}" || {
+    warn "cannot generate the agent git wiring"
+    exit 1
+  }
+
+  gitconfig=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-gitconfig.XXXXXX") || {
+    warn "cannot create the agent git config"
+    exit 1
+  }
+  cleanup_paths+=("$gitconfig")
+  {
+    printf '%s\n' \
+      '# Generated by bin/omp-sandbox for this launch; edit ~/.gitconfig instead.'
+    if [ -n "$gh_owner" ]; then
+      printf '%s\n' \
+        "# The human ~/.gitconfig (included below) rewrites the human's own" \
+        "# https://github.com/$gh_owner/ remotes to SSH, since their key lives on" \
+        "# the host. The agent has no GitHub SSH key, so those remotes must stay" \
+        '# on HTTPS for the agent token. git keeps the first of two equally long' \
+        '# insteadOf matches, so this section has to come before the include.' \
+        "[url \"https://github.com/$gh_owner/\"]" \
+        "	insteadOf = https://github.com/$gh_owner/" \
+        "	insteadOf = git@github.com:$gh_owner/" \
+        "	insteadOf = ssh://git@github.com/$gh_owner/" \
+        "[url \"http://github.com/$gh_owner/\"]" \
+        "	insteadOf = http://github.com/$gh_owner/"
+    fi
+    # The human config supplies the tooling; the wiring overrides identity,
+    # signing, credentials and hooks for the agent.
+    printf '%s\n' \
+      '[include]' \
+      '	path = ~/.gitconfig' \
+      '[include]' \
+      "	path = $agent_wiring/gitconfig"
+    # Git's ssh must use only the generated agent config (or fail) so it never
+    # falls back to the human's ssh config, keys or forwarded agent.
+    if [ -f "$agent_wiring/ssh-config" ]; then
+      printf '%s\n' \
+        '[core]' \
+        "	sshCommand = ssh -F \"$agent_wiring/ssh-config\" -o IdentitiesOnly=yes -o IdentityAgent=none"
+    else
+      printf '%s\n' \
+        '[core]' \
+        '	sshCommand = false'
+    fi
+  } >"$gitconfig"
+
+  # fj reads its login from XDG_DATA_HOME/forgejo-cli; a PATH shim points it at
+  # a private data dir holding only the agent's keys.json.
+  mkdir -p "$agent_data/forgejo-cli"
+  if [ -r "$forgejo_agent/fj/forgejo-cli/keys.json" ]; then
+    ln -sfn "$forgejo_agent/fj/forgejo-cli/keys.json" "$agent_data/forgejo-cli/keys.json"
+  fi
+  real_fj=$(command -v fj 2>/dev/null) || real_fj=""
+  if [ -n "$real_fj" ]; then
+    printf '%s\n' \
+      '#!/bin/sh' \
+      '# fj as the agent account: read its login from this launch private data dir.' \
+      "XDG_DATA_HOME=$agent_data" \
+      'export XDG_DATA_HOME' \
+      "exec $real_fj \"\$@\"" >"$shim_dir/fj"
+    chmod 755 "$shim_dir/fj"
+  fi
+  ln -s "$real_omp" "$shim_dir/omp" || {
+    warn "cannot create the agent omp shim"
+    exit 1
+  }
+  export PATH="$shim_dir${PATH:+:$PATH}"
+
+  # Human credentials and overrides must not leak into the agent process tree.
+  unset SSH_AUTH_SOCK GPG_AGENT_INFO SSH_AGENT_PID \
+    GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  for var in "${!GIT_@}"; do
+    case "$var" in
+    GIT_CONFIG_* | GIT_AUTHOR_* | GIT_COMMITTER_* | GIT_SSH_COMMAND)
+      unset "$var"
+      ;;
+    esac
+  done
+  export GNUPGHOME="$gpg_home"
+  export GIT_CONFIG_GLOBAL="$gitconfig"
+  export GH_CONFIG_DIR="$gh_config_dir"
+  if [ -r "$agent_config/github/token" ]; then
+    gh_token=$(cat -- "$agent_config/github/token" 2>/dev/null) || gh_token=""
+    if [ -n "$gh_token" ]; then
+      export GH_TOKEN="$gh_token"
+    fi
+  fi
+  [ -d "$agent_config" ] && export OMP_AGENT_CONFIG_DIR="$agent_config"
+
+  # Stop the temp gpg-agent before removing its homedir.
+  cleanup() {
+    if command -v gpgconf >/dev/null 2>&1; then
+      gpgconf --homedir "$gpg_home" --kill all 2>/dev/null || true
+    fi
+    local path
+    for path in "${cleanup_paths[@]}"; do
+      rm -rf -- "$path"
+    done
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  if [ -n "${OMP_SANDBOX_EXEC:-}" ]; then
+    bash -c "$OMP_SANDBOX_EXEC"
+  else
+    "$real_omp" "$@"
+  fi
+  exit $?
+fi
+
+bwrap_bin=${OMP_SANDBOX_BWRAP:-}
+if [ -z "$bwrap_bin" ]; then
+  bwrap_bin=$(command -v bwrap 2>/dev/null) || bwrap_bin=""
+  if [ -z "$bwrap_bin" ] && [ -x /usr/sbin/bwrap ]; then
+    bwrap_bin=/usr/sbin/bwrap
+  fi
+fi
+if [ -z "$bwrap_bin" ] || [ ! -x "$bwrap_bin" ]; then
+  warn "bubblewrap is required but was not found/executable (${OMP_SANDBOX_BWRAP:-bwrap})"
+  warn "refusing to run omp unsandboxed; set OMP_NO_SANDBOX=1 to run it directly"
+  exit 126
+fi
 
 # .zshenv reads the API keys from the login keyring, but the sandbox has no
 # D-Bus. Resolve them once here, on the host, when the caller's environment
@@ -374,17 +676,22 @@ add_ro /sys
 # host conveniences the agent's ssh does not need, so mask them.
 [ -d /etc/ssh/ssh_config.d ] && bwrap_args+=(--tmpfs /etc/ssh/ssh_config.d)
 
-# Workspace. ~/dots holds host-executed code (this wrapper and install.sh), so
-# it is read-only unless the caller opts in to developing the dotfiles from
-# inside. The gh config inside it is masked even then: it carries the human's
-# GitHub token.
-if [ "$dots_rw" = 1 ]; then
-  add_rw "$home_dir/dots"
-else
-  add_ro "$home_dir/dots"
+# Workspace. The dots checkout holds host-executed code (this wrapper and
+# install.sh), so it is read-only unless the caller opts in to developing the
+# dotfiles from inside. The gh config inside it is masked even then: it carries
+# the human's GitHub token. In a devcontainer the checkout sits under
+# ~/.config/coderv2, so create that parent in the tmpfs home first.
+dots_parent=$(dirname "$dots_dir")
+if [ "$dots_parent" != "$home_dir" ]; then
+  bwrap_args+=(--dir "$dots_parent")
 fi
-if [ -d "$home_dir/dots/.config/gh" ]; then
-  bwrap_args+=(--tmpfs "$home_dir/dots/.config/gh")
+if [ "$dots_rw" = 1 ]; then
+  add_rw "$dots_dir"
+else
+  add_ro "$dots_dir"
+fi
+if [ -d "$dots_dir/.config/gh" ]; then
+  bwrap_args+=(--tmpfs "$dots_dir/.config/gh")
 fi
 add_rw "$home_dir/Projects"
 add_rw "$home_dir/go"
@@ -487,47 +794,61 @@ fi
 # and bound at a fixed path. It includes the human ~/.gitconfig for the tooling
 # (aliases, delta, editor) and then overrides identity, signing and the
 # github.com credential path.
-# The first secret key in an agent keyring, which is the key id its commit
-# signatures display.
-first_secret_key() {
-  local homedir=$1 colons
-  [ -d "$homedir" ] || return 0
-  command -v gpg >/dev/null 2>&1 || return 0
-  colons=$(GNUPGHOME=$homedir gpg --list-secret-keys --with-colons 2>/dev/null) || return 0
-  printf '%s\n' "$colons" | awk -F: '/^fpr:/ { print $10; exit }'
-}
-
 # One keyring holds both agent keys and one wrapper pins GNUPGHOME for both, so
 # each forge's section names its own key by fingerprint rather than relying on a
 # per-forge wrapper. gpg must be able to write next to the keyrings, so they are
-# copied into a private temp dir: the human's keyring stays untouched and is
-# never mounted.
+# copied or imported into a private temp dir: the human's keyring stays
+# untouched and is never mounted. Both layouts are accepted: a host's gnupg
+# directories and a mounted secret's armored signing-key.asc files.
 gpg_home=""
-gh_key=$gh_signing_key
-[ -n "$gh_key" ] || gh_key=$(first_secret_key "$agent_config/github/gnupg")
-if [ -n "$gh_key" ] && [ ! -d "$agent_config/github/gnupg" ]; then
-  gh_key=""
-  warn "no GPG keyring at $agent_config/github/gnupg; GitHub commits stay unsigned"
+gh_gnupg=$agent_config/github/gnupg
+fj_gnupg=$forgejo_agent/gnupg
+gh_asc=$agent_config/github/signing-key.asc
+fj_asc=$forgejo_agent/signing-key.asc
+
+gh_key=""
+if [ -d "$gh_gnupg" ]; then
+  gh_key=$(first_secret_key "$gh_gnupg")
+elif [ -r "$gh_asc" ]; then
+  gh_key=$(asc_secret_key "$gh_asc")
 fi
-fj_key=$(first_secret_key "$forgejo_agent/gnupg")
-if [ -d "$agent_config/github/gnupg" ] || [ -d "$forgejo_agent/gnupg" ]; then
+if [ -z "$gh_key" ]; then
+  warn "no GitHub signing key at $gh_gnupg or $gh_asc; GitHub commits stay unsigned"
+fi
+fj_key=$(first_secret_key "$fj_gnupg")
+[ -n "$fj_key" ] || fj_key=$(asc_secret_key "$fj_asc")
+if [ -n "$fj_user" ] && [ -n "$fj_host" ] && [ -z "$fj_key" ]; then
+  warn "no Forgejo signing key at $fj_gnupg or $fj_asc; Forgejo commits stay unsigned"
+fi
+
+if [ -d "$gh_gnupg" ] || [ -d "$fj_gnupg" ] || [ -r "$gh_asc" ] || [ -r "$fj_asc" ]; then
   gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-gnupg.XXXXXX") || {
     warn "cannot create the sandbox GPG home"
     exit 1
   }
   cleanup_paths+=("$gpg_home")
   chmod 700 "$gpg_home"
-  if [ -d "$agent_config/github/gnupg" ]; then
-    cp -a "$agent_config/github/gnupg/." "$gpg_home/" || {
+  if [ -d "$gh_gnupg" ]; then
+    cp -a "$gh_gnupg/." "$gpg_home/" || {
       warn "cannot copy the GitHub GPG keyring"
       exit 1
     }
+  elif [ -r "$gh_asc" ]; then
+    command -v gpg >/dev/null 2>&1 &&
+      gpg --homedir "$gpg_home" --batch --quiet --import "$gh_asc" 2>/dev/null ||
+      warn "cannot import $gh_asc into the sandbox keyring"
   fi
   # Import the second keyring rather than copying it: a second cp -a would
   # overwrite pubring.kbx and leave only one key.
-  if [ -d "$forgejo_agent/gnupg" ] && command -v gpg >/dev/null 2>&1; then
-    GNUPGHOME=$forgejo_agent/gnupg gpg --batch --armor --export-secret-keys 2>/dev/null |
-      GNUPGHOME=$gpg_home gpg --batch --import 2>/dev/null || true
+  if [ -d "$fj_gnupg" ]; then
+    if command -v gpg >/dev/null 2>&1; then
+      GNUPGHOME=$fj_gnupg gpg --batch --armor --export-secret-keys 2>/dev/null |
+        gpg --homedir "$gpg_home" --batch --import 2>/dev/null || true
+    fi
+  elif [ -r "$fj_asc" ]; then
+    command -v gpg >/dev/null 2>&1 &&
+      gpg --homedir "$gpg_home" --batch --quiet --import "$fj_asc" 2>/dev/null ||
+      warn "cannot import $fj_asc into the sandbox keyring"
   fi
   # GNUPGHOME is unset inside (see below), so a wrapper pins it instead.
   real_gpg=$(command -v gpg) || real_gpg=/usr/bin/gpg
@@ -538,21 +859,7 @@ if [ -d "$agent_config/github/gnupg" ] || [ -d "$forgejo_agent/gnupg" ]; then
   bwrap_args+=(--bind "$gpg_home" /run/omp-agent-gnupg)
 fi
 
-# GitHub's agent account: the identity, plus its own keyring when one is
-# configured. The account name and email are the commit attribution (the
-# noreply address GitHub accepts for it).
-if [ -z "$gh_user" ]; then
-  gh_user=omp-agent
-  gh_email=omp-agent@invalid
-  warn "no github.user in $agent_config/config.json; commits use $gh_user <$gh_email>"
-elif [ -z "$gh_email" ]; then
-  gh_email=$gh_user@invalid
-  warn "no github.email in $agent_config/config.json; commits use $gh_email"
-fi
-if [ -n "$fj_user" ] && [ -z "$fj_email" ]; then
-  fj_email=$fj_user@invalid
-  warn "no Forgejo agent email in $agent_config/config.json; commits there use $fj_email"
-fi
+resolve_agent_identity
 
 # Both forges' identities, signing keys and hooks come from the shared
 # generator. It writes files for a home git can be pointed at; here they land in
@@ -564,6 +871,20 @@ agent_wiring=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-git.XXXXXX") || {
 }
 cleanup_paths+=("$agent_wiring")
 wiring_ro=/run/omp-agent-git
+# The mounted secret's files can be 0444, and ssh rejects a private key that
+# group or others can read, so stage a private 600 copy for the ssh config.
+fj_ssh_key=""
+if [ -r "$forgejo_agent/ssh-key" ]; then
+  fj_ssh_key=$agent_wiring/forgejo-ssh-key
+  cp -- "$forgejo_agent/ssh-key" "$fj_ssh_key" || {
+    warn "cannot copy the Forgejo SSH key"
+    exit 1
+  }
+  chmod 600 "$fj_ssh_key" || {
+    warn "cannot set permissions on the Forgejo SSH key"
+    exit 1
+  }
+fi
 wiring_args=(
   --creds "$agent_ro"
   --creds-source "$agent_config"
@@ -579,6 +900,7 @@ if [ -n "$fj_user" ] && [ -n "$fj_host" ]; then
   [ -n "$fj_ssh_host" ] && wiring_args+=(--forgejo-ssh-host "$fj_ssh_host")
   [ -n "$fj_email" ] && wiring_args+=(--forgejo-email "$fj_email")
   [ -n "$fj_key" ] && wiring_args+=(--forgejo-key "$fj_key")
+  [ -n "$fj_ssh_key" ] && wiring_args+=(--forgejo-ssh-key "$wiring_ro/forgejo-ssh-key")
 fi
 "$(dirname "$script_path")/agent-git-wiring" "${wiring_args[@]}" || {
   warn "cannot generate the agent git wiring"
@@ -649,8 +971,9 @@ fi
 add_ro "$home_dir/.oh-my-zsh"
 
 # Read-only identity files: the generated git config above includes
-# ~/.gitconfig from ~/dots, and no agent write path needs either tree. The
-# dotfiles themselves are recreated as symlinks into ~/dots by the scan below.
+# ~/.gitconfig from the dots checkout, and no agent write path needs either
+# tree. The dotfiles themselves are recreated as symlinks into the checkout by
+# the scan below.
 add_ro "$home_dir/.agents"
 add_ro "$home_dir/.diagram-design"
 
@@ -699,8 +1022,8 @@ bwrap_args+=(--setenv ZELLIJ_AUTOATTACH 0)
 cwd_bind=1
 [ -d "$PWD" ] || cwd_bind=0
 # Resolve the physical path: a cwd that is a symlinked dotfile (~/.config/nvim
-# -> ~/dots/...) must inherit the target tree's access, not get a fresh rw bind
-# over a read-only mount or a secret directory.
+# -> the dots checkout) must inherit the target tree's access, not get a fresh
+# rw bind over a read-only mount or a secret directory.
 pwd_real=$(readlink -f "$PWD" 2>/dev/null) || pwd_real=$PWD
 case "$pwd_real" in
 "$home_dir" | / | /home | /tmp | /run | /dev | /proc | /sys | /usr | /etc | /opt) cwd_bind=0 ;;
@@ -720,7 +1043,7 @@ for secret in "$human_gpg" "$home_dir/.gnupg" "$home_dir/.ssh" "$home_dir/.local
 done
 
 cwd_mounted=0
-for root in "$home_dir/Projects" "$home_dir/dots" "$home_dir/go" \
+for root in "$home_dir/Projects" "$dots_dir" "$home_dir/go" \
   "$home_dir/.omp" "$home_dir/.cache" "$home_dir/.bun" "$home_dir/.cargo" \
   "$home_dir/.asdf" "$home_dir/.local" "$home_dir/.config/r3" \
   "$home_dir/.oh-my-zsh" "$home_dir/.agents" "$home_dir/.diagram-design"; do
@@ -730,12 +1053,13 @@ done
 bwrap_args+=(--ro-bind "$overlay" /run/omp-sandbox-config.yml)
 bwrap_args+=(--ro-bind "$shim_dir" /run/omp-sandbox-bin)
 
-# ~/dots is mounted at its real path, so the dotfile symlinks the tmpfs home
-# dropped can be recreated with --symlink. Scan the two levels that hold them
-# (~ and ~/.config) instead of hardcoding names, so a new dots link appears in
-# the sandbox without touching this script. One find per directory reports the
-# link target directly; only relative targets need the slow readlink. The one
-# exclusion is ~/.config/gh, which carries the human's GitHub token.
+# The dots checkout is mounted at its real path, so the dotfile symlinks the
+# tmpfs home dropped can be recreated with --symlink. Scan the two levels that
+# hold them (~ and ~/.config) instead of hardcoding names, so a new dots link
+# appears in the sandbox without touching this script. One find per directory
+# reports the link target directly; only relative targets need the slow
+# readlink. The one exclusion is ~/.config/gh, which carries the human's GitHub
+# token.
 scan_dots_links() {
   local dir=$1 link target
   [ -d "$dir" ] || return 0
@@ -744,7 +1068,7 @@ scan_dots_links() {
     case "$link" in
     "$home_dir/.config/gh") continue ;;
     # Never re-expose the leftover bot creds dir, even if it is a symlink into
-    # ~/dots.
+    # the dots checkout.
     "$home_dir/.config/git-bot-identity") continue ;;
     esac
     case "$target" in
@@ -752,7 +1076,7 @@ scan_dots_links() {
     *) target=$(readlink -f "$link" 2>/dev/null) || continue ;;
     esac
     case "$target" in
-    "$home_dir/dots" | "$home_dir/dots/"*) ;;
+    "$dots_dir" | "$dots_dir/"*) ;;
     *) continue ;;
     esac
     bwrap_args+=(--symlink "$target" "$link")
@@ -762,7 +1086,7 @@ scan_dots_links "$home_dir"
 scan_dots_links "$home_dir/.config"
 
 # Bind the cwd after the symlinks, so --chdir follows a cwd that is itself a
-# dots symlink (~/.config/nvim) into the mounted target.
+# dots symlink (~/.config/nvim) into the mounted checkout.
 if [ "$cwd_bind" = 1 ]; then
   if [ "$cwd_mounted" = 1 ]; then
     # The physical path exists inside its mount; the textual one may be a

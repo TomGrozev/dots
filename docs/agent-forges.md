@@ -4,6 +4,8 @@ One-time setup so agents open PRs on GitHub and Forgejo as their own identity. B
 
 ## Config directory
 
+On a host, `~/.config/omp-agent/` holds two `gnupg/` keyring directories:
+
 ```
 ~/.config/omp-agent/
 ├── config.json                     # ids for both forges
@@ -16,6 +18,23 @@ One-time setup so agents open PRs on GitHub and Forgejo as their own identity. B
     ├── gnupg/                      # agent signing keyring
     └── fj/forgejo-cli/keys.json    # fj login token
 ```
+
+A Coder devcontainer mounts the same identity secret read-only and sets
+`OMP_AGENT_CONFIG_DIR` to it. Its flat keys map to files, with armored
+passphrase-less secret keys instead of keyring directories:
+
+```
+config.json
+github/token
+github/signing-key.asc
+forgejo/signing-key.asc
+forgejo/ssh-key
+forgejo/known_hosts
+forgejo/fj/forgejo-cli/keys.json
+```
+
+`bin/omp-sandbox` accepts both layouts: it copies a `gnupg/` directory into its
+temp keyring when present, or imports the matching `signing-key.asc`.
 
 `config.json` records who owns each identity. Angle brackets are placeholders, and `id` is a JSON number:
 
@@ -30,12 +49,19 @@ A missing `github` or `forgejo` section disables that forge. No path or name is 
 
 Tools that read it:
 
-- `bin/omp-sandbox`: sets the commit identity inside a sandbox.
+- `bin/omp-sandbox`: sets the commit identity for omp on hosts and devcontainers.
 - `bin/repo-protect`: applies branch protection.
 
 Forge detection: a remote URL whose host is `github.com` is GitHub; a host equal to `forgejo.host` or `forgejo.sshHost` is Forgejo; anything else is an error.
 
-The commit email is `<id>+<user>@users.noreply.github.com`, which links the commits to the account. The sandbox copies the keyring into a private temp dir so gpg can write there, and git signs with `signingKey` through a wrapper that points at it.
+The commit email is `<id>+<user>@users.noreply.github.com`, which links the commits to the account. The wrapper copies or imports the keyring into a private temp dir so gpg can write there, and configures git to sign with the fingerprint of the key in that keyring.
+
+`bin/omp-sandbox` is installed as `~/.local/bin/omp` on plain Linux hosts and in Coder devcontainers, running omp as the agent identity:
+
+- **Plain Linux host**: omp runs inside a bubblewrap sandbox, with the agent keyring copied/imported into the sandbox and the human keyring, SSH agent and `~/.config/gh` out of reach.
+- **Coder devcontainer**: the pod's seccomp/capability policy blocks user namespaces, so the wrapper does not use bubblewrap. It launches only the omp process tree with a per-launch agent environment: a temp `GNUPGHOME` built from the mounted secret, a generated `GIT_CONFIG_GLOBAL` including human `~/.gitconfig` plus agent wiring, the agent `GH_TOKEN`/gh config, and an `fj` shim using the agent login. Interactive shells and their files are untouched; missing or invalid config falls back to `omp-agent` with signing off, never the human identity.
+
+In a devcontainer the interactive shell outside omp keeps the human identity. `coder ssh -A -G <workspace>` forwards the human's SSH agent and GPG for signing there; omp started through `omp-sandbox` still uses only the agent identity and does not see that forwarded agent.
 
 ## Setup
 
@@ -46,7 +72,7 @@ The wizard has nine stages:
 1. Config directory and your identity. Creates `~/.config/omp-agent` at mode 700 and records your name and GitHub noreply email for the `Co-authored-by` trailers.
 2. GitHub machine account. Opens the signup page, asks for the account login, then walks through adding it as a collaborator on your repos.
 3. GitHub token. A classic PAT with the `repo` scope, checked with `gh api user` using that token, then written to `github/token` at mode 600. The account id from the API gives the commit email.
-4. GitHub signing key. An unprotected Ed25519 key in `github/gnupg`, with its public half pasted into the machine account's GPG keys page. `signingKey` holds the last 16 characters of the fingerprint.
+4. GitHub signing key. An unprotected Ed25519 key in `github/gnupg`, with its public half pasted into the machine account's GPG keys page. `signingKey` records the last 16 characters of its fingerprint.
 5. Forgejo instance and agent account. Host, SSH host, agent user and email. Answer no to leave Forgejo disabled.
 6. Forgejo SSH key. An Ed25519 key in `forgejo/`, and the server's host key scanned into `known_hosts` after you confirm its fingerprint.
 7. Forgejo signing key. An unprotected Ed25519 key in `forgejo/gnupg`.
@@ -69,7 +95,7 @@ Commit authorship marks agent commits: the commits carry the agent's own GPG sig
 
 ## Pushing a branch
 
-The agent pushes the current branch with `git push -u origin <branch>`, on both forges. The commits carry the agent's own GPG signature, and each forge verifies it against the key registered on the account, GitHub under `github/gnupg`, Forgejo under `forgejo/gnupg`.
+The agent pushes the current branch with `git push -u origin <branch>`, on both forges. The commits carry the agent's own GPG signature, and each forge verifies it against the key registered on the account, GitHub's under `github/gnupg` or `github/signing-key.asc`, Forgejo's under `forgejo/gnupg` or `forgejo/signing-key.asc`.
 
 Nothing is rewritten or forced. The agent rebases only when asked, and pushes the rebase with `git push --force-with-lease`. If the remote branch holds commits the local branch lacks, git rejects the push, and the agent reports it instead of forcing.
 
