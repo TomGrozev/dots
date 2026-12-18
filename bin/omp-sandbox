@@ -690,6 +690,7 @@ if [ "$env_only" = 1 ]; then
     cleanup_paths+=("$seatbelt_tmp")
     chmod 700 "$seatbelt_tmp"
     export TMPDIR="$seatbelt_tmp"
+    export CLANG_MODULE_CACHE_PATH="$seatbelt_tmp/clang-module-cache"
 
     # SBPL string literal. Seatbelt matches realpaths (/tmp is /private/tmp),
     # so canonicalise; a not-yet-created leaf keeps its canonical parent.
@@ -839,7 +840,11 @@ if [ "$env_only" = 1 ]; then
       [ -n "$p" ] || continue
       sbpl_quote "$p"
       add_rule '(deny file-read* (subpath %s))' "$sbpl_lit"
+      add_rule '(deny file-read-data (subpath %s))' "$sbpl_lit"
     done
+    sbpl_quote "$home_dir/.omp/run/daemon/token"
+    add_rule '(deny file-read* (literal %s))' "$sbpl_lit"
+    add_rule '(deny file-read-data (literal %s))' "$sbpl_lit"
 
     add_rule '(deny file-write*)'
     for p in /dev/null /dev/tty /dev/ptmx /dev/stdout /dev/stderr /dev/dtracehelper; do
@@ -896,12 +901,17 @@ if [ "$env_only" = 1 ]; then
     # commands outside Seatbelt; allow only the agent's own sockets and the
     # system resolver/log sockets. General TCP/UDP stays allowed: omp needs it.
     add_rule '(deny network-outbound (remote unix-socket))'
-    for p in "$seatbelt_tmp" "$gpg_home" "$home_dir/.omp/run"; do
+    for p in "$seatbelt_tmp" "$gpg_home" \
+      "$home_dir/.omp/run/session-owners" "$home_dir/.omp/run/mnemopi"; do
       sbpl_quote "$p"
       add_rule '(allow network-outbound (remote unix-socket (subpath %s)))' "$sbpl_lit"
     done
     add_rule '(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")))'
     add_rule '(allow network-outbound (remote unix-socket (literal "/private/var/run/syslog")))'
+    for p in "$home_dir/.omp/run/daemon" "$home_dir/.omp/run/daemons"; do
+      sbpl_quote "$p"
+      add_rule '(deny network-outbound (remote unix-socket (subpath %s)))' "$sbpl_lit"
+    done
     for p in "${sb_secrets[@]}"; do
       [ -n "$p" ] || continue
       sbpl_quote "$p"
