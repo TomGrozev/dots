@@ -161,6 +161,18 @@ if [ -z "$real_omp" ]; then
   exit 127
 fi
 
+# Inside the macOS Seatbelt run, agent shells may resolve this wrapper again.
+# A process cannot apply a second restrictive Seatbelt profile (sandbox_apply
+# returns 71), so when OMP_SANDBOX is set and the probe proves we are already
+# sandboxed, run the real omp directly.
+if [ "$os" = "Darwin" ] && [ -n "${OMP_SANDBOX:-}" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
+  probe_rc=0
+  /usr/bin/sandbox-exec -p '(version 1)(allow default)' -- /usr/bin/true >/dev/null 2>&1 || probe_rc=$?
+  if [ "$probe_rc" -eq 71 ]; then
+    exec "$real_omp" "$@"
+  fi
+fi
+
 # `omp update` rewrites ~/.local/lib/omp itself, so it must run outside the
 # sandbox (that tree is read-only inside it). The updater targets the first
 # `omp` on PATH; ~/.local/bin/omp is this wrapper symlink, which resolves to a
@@ -168,8 +180,15 @@ fi
 # directory for this run so the updater replaces the binary, not the wrapper.
 # On macOS omp is Homebrew-managed and must not be rewritten in place.
 if [ "${1:-}" = "update" ]; then
-  if [ "$os" = "Darwin" ]; then
-    warn "omp is managed by Homebrew on macOS; run: brew upgrade omp"
+  if [ "$os" = "Darwin" ] && [ "$real_omp" != "$HOME/.local/lib/omp/omp" ]; then
+    case "$real_omp" in
+    /opt/homebrew/* | /usr/local/*)
+      warn "omp is managed by Homebrew on macOS; run: brew upgrade omp"
+      ;;
+    *)
+      warn "omp is managed outside ~/.local/lib/omp; update it with its own installer"
+      ;;
+    esac
     exit 1
   elif [ "${DEVCONTAINER:-}" != "true" ]; then
     warn "omp update runs outside the sandbox (it rewrites ~/.local/lib/omp)"
@@ -709,6 +728,7 @@ if [ "$env_only" = 1 ]; then
             base=${parent##*/}
             rest="/$base$rest"
             parent=${parent%/*}
+            [ -n "$parent" ] || parent=/
           done
           [ -n "$path_resolved" ] || path_resolved=$p
           path_cache[$p]=$path_resolved
@@ -763,8 +783,12 @@ if [ "$env_only" = 1 ]; then
     esac
     for secret in "${sb_secrets[@]}" "$agent_config" "$home_dir/.local"; do
       [ -n "$secret" ] || continue
-      resolve_cached "$secret"
-      s_real=${path_resolved:-$secret}
+      if [ -e "$secret" ]; then
+        resolve_cached "$secret"
+        s_real=$path_resolved
+      else
+        s_real=""
+      fi
       for s in "$secret" "$s_real"; do
         [ -n "$s" ] || continue
         case "$pwd_real" in "$s" | "$s/"*) cwd_bind=0 ;; esac
@@ -786,6 +810,7 @@ if [ "$env_only" = 1 ]; then
     )
     cwd_mounted=0
     for root in "${sb_roots[@]}"; do
+      [ -e "$root" ] || continue
       resolve_cached "$root"
       r_real=$path_resolved
       [ -n "$r_real" ] || continue
@@ -866,10 +891,18 @@ if [ "$env_only" = 1 ]; then
       add_rule '(deny file-write* (subpath %s))' "$sbpl_lit"
     done
 
-    # Unix-socket connects are network-outbound, not file accesses; deny the
-    # human agent sockets by path. General network stays allowed: omp needs it.
-    for p in "${sb_secrets[@]}" \
-      "$home_dir/Library/Group Containers" "$home_dir/Library/Containers"; do
+    # Unix-socket connects are network-outbound, not file accesses. Deny them
+    # by default so multiplexer, container and other host daemons cannot run
+    # commands outside Seatbelt; allow only the agent's own sockets and the
+    # system resolver/log sockets. General TCP/UDP stays allowed: omp needs it.
+    add_rule '(deny network-outbound (remote unix-socket))'
+    for p in "$seatbelt_tmp" "$gpg_home" "$home_dir/.omp/run"; do
+      sbpl_quote "$p"
+      add_rule '(allow network-outbound (remote unix-socket (subpath %s)))' "$sbpl_lit"
+    done
+    add_rule '(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")))'
+    add_rule '(allow network-outbound (remote unix-socket (literal "/private/var/run/syslog")))'
+    for p in "${sb_secrets[@]}"; do
       [ -n "$p" ] || continue
       sbpl_quote "$p"
       add_rule '(deny network-outbound (remote unix-socket (subpath %s)))' "$sbpl_lit"
@@ -878,7 +911,6 @@ if [ "$env_only" = 1 ]; then
       sbpl_quote "$human_ssh_sock"
       add_rule '(deny network-outbound (remote unix-socket (path %s)))' "$sbpl_lit"
     fi
-    add_rule '(deny network-outbound (remote unix-socket (regex #"^/private/tmp/com\.apple\.launchd\.[^/]+/Listeners")))'
 
     # Keychain, LaunchServices/AppleEvents and direct process-exec escapes.
     add_rule '(deny mach-lookup (global-name "com.apple.SecurityServer"))'

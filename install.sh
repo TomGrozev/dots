@@ -1258,7 +1258,13 @@ rm -f "$LOCAL_BIN/sandbox/omp"
 rmdir "$LOCAL_BIN/sandbox" 2>/dev/null || true
 
 if { [ "$UNAME_OS" = "linux" ] || [ "$UNAME_OS" = "darwin" ]; } && [ "$AGENT_POD" != "true" ]; then
-  if [ -x "$OMP_REAL" ] && [ -f "$LOCAL_BIN/omp" ] && [ ! -L "$LOCAL_BIN/omp" ]; then
+  if [ "$UNAME_OS" = "darwin" ] && [ ! -x "$OMP_REAL" ] &&
+    [ -f "$LOCAL_BIN/omp" ] && [ ! -L "$LOCAL_BIN/omp" ]; then
+    echo "Migrating ~/.local/bin/omp to $OMP_REAL..."
+    mkdir -p "$(dirname "$OMP_REAL")"
+    mv "$LOCAL_BIN/omp" "$OMP_REAL"
+    chmod +x "$OMP_REAL"
+  elif [ -x "$OMP_REAL" ] && [ -f "$LOCAL_BIN/omp" ] && [ ! -L "$LOCAL_BIN/omp" ]; then
     rm -f "$LOCAL_BIN/omp"
   fi
   link_entry "$DOTFILES_DIR/bin/omp-sandbox" "$LOCAL_BIN/omp" "~/.local/bin/omp"
