@@ -275,11 +275,13 @@ omp_host_update() {
 }
 
 # The devcontainer image owns omp (it rebuilds it), and on macOS Homebrew owns
-# it (`brew upgrade omp`), so there is no host-side update to run there.
-# OMP_SANDBOX and OMP_SANDBOX_EXEC are re-entry/probe runs.
+# omp unless it lives at ~/.local/lib/omp/omp, so there is no host-side update
+# to run there. OMP_SANDBOX and OMP_SANDBOX_EXEC are re-entry/probe runs.
 if [ -z "${OMP_SANDBOX:-}" ] && [ -z "${OMP_SANDBOX_EXEC:-}" ] &&
-  [ "${DEVCONTAINER:-}" != "true" ] && [ "$os" != "Darwin" ]; then
-  omp_host_update
+  [ "${DEVCONTAINER:-}" != "true" ]; then
+  if [ "$os" != "Darwin" ] || [ "$real_omp" = "$HOME/.local/lib/omp/omp" ]; then
+    omp_host_update
+  fi
 fi
 
 home_dir=$HOME
