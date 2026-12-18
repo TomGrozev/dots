@@ -693,6 +693,12 @@ if [ "$env_only" = 1 ]; then
     chmod 700 "$seatbelt_tmp"
     export TMPDIR="$seatbelt_tmp"
     export CLANG_MODULE_CACHE_PATH="$seatbelt_tmp/clang-module-cache"
+    # The host daemon socket and token are denied. Point omp at an unwritable
+    # daemon dir so its session-lease client skips the host daemon, its daemon
+    # startup fails without spawning a lingering sandbox daemon, and inherited
+    # host daemon overrides cannot reconnect.
+    export OMP_DAEMON_DIR="/var/empty/omp-sandbox"
+    unset OMP_DAEMON_TCP OMP_DAEMON_RESUME
 
     # SBPL string literal. Seatbelt matches realpaths (/tmp is /private/tmp),
     # so canonicalise; a not-yet-created leaf keeps its canonical parent.
