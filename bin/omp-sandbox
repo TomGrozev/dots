@@ -91,6 +91,7 @@ if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
   fi
   OMP_SANDBOX_REEXEC=1 exec "$reexec_bash" "$0" "$@"
 fi
+unset OMP_SANDBOX_REEXEC
 
 # On-demand embedding runtime: omp installs fastembed, whose onnxruntime-node
 # postinstall downloads a CUDA build from GitHub unless told to skip. That
@@ -165,9 +166,15 @@ fi
 # `omp` on PATH; ~/.local/bin/omp is this wrapper symlink, which resolves to a
 # shebang script, so the updater refuses it. Point PATH at the real binary's
 # directory for this run so the updater replaces the binary, not the wrapper.
-if [ "${1:-}" = "update" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
-  warn "omp update runs outside the sandbox (it rewrites ~/.local/lib/omp)"
-  PATH="$(dirname "$real_omp"):$PATH" exec "$real_omp" "$@"
+# On macOS omp is Homebrew-managed and must not be rewritten in place.
+if [ "${1:-}" = "update" ]; then
+  if [ "$os" = "Darwin" ]; then
+    warn "omp is managed by Homebrew on macOS; run: brew upgrade omp"
+    exit 1
+  elif [ "${DEVCONTAINER:-}" != "true" ]; then
+    warn "omp update runs outside the sandbox (it rewrites ~/.local/lib/omp)"
+    PATH="$(dirname "$real_omp"):$PATH" exec "$real_omp" "$@"
+  fi
 fi
 
 if [ -n "${OMP_NO_SANDBOX:-}" ]; then
@@ -248,10 +255,11 @@ omp_host_update() {
   fi
 }
 
-# The devcontainer image owns omp (it rebuilds it), so there is no host-side
-# update to run there. OMP_SANDBOX and OMP_SANDBOX_EXEC are re-entry/probe runs.
+# The devcontainer image owns omp (it rebuilds it), and on macOS Homebrew owns
+# it (`brew upgrade omp`), so there is no host-side update to run there.
+# OMP_SANDBOX and OMP_SANDBOX_EXEC are re-entry/probe runs.
 if [ -z "${OMP_SANDBOX:-}" ] && [ -z "${OMP_SANDBOX_EXEC:-}" ] &&
-  [ "${DEVCONTAINER:-}" != "true" ]; then
+  [ "${DEVCONTAINER:-}" != "true" ] && [ "$os" != "Darwin" ]; then
   omp_host_update
 fi
 
@@ -625,13 +633,24 @@ if [ "$env_only" = 1 ]; then
   [ -d "$agent_config" ] && export OMP_AGENT_CONFIG_DIR="$agent_config"
 
   if [ "$seatbelt" = 1 ]; then
-    sandbox_exec=$(command -v sandbox-exec 2>/dev/null) || sandbox_exec=""
-    [ -n "$sandbox_exec" ] || sandbox_exec=/usr/bin/sandbox-exec
+    sandbox_exec=/usr/bin/sandbox-exec
     if [ ! -x "$sandbox_exec" ]; then
       warn "sandbox-exec is required for macOS Seatbelt but was not found/executable ($sandbox_exec)"
       warn "refusing to run omp unsandboxed; set OMP_NO_SANDBOX=1 to run it directly"
       exit 126
     fi
+
+    # .zshenv reads these from the login Keychain, which the profile denies;
+    # fetch them on the host when the caller did not inherit them.
+    if [ -z "${NEURALWATT_API_KEY:-}" ]; then
+      NEURALWATT_API_KEY=$(/usr/bin/security find-generic-password -s neuralwatt-api-key -w 2>/dev/null) || NEURALWATT_API_KEY=""
+      [ -n "$NEURALWATT_API_KEY" ] && export NEURALWATT_API_KEY
+    fi
+    if [ -z "${ANTHROPIC_OAUTH_TOKEN:-}" ]; then
+      ANTHROPIC_OAUTH_TOKEN=$(/usr/bin/security find-generic-password -s anthropic-oauth-token -w 2>/dev/null) || ANTHROPIC_OAUTH_TOKEN=""
+      [ -n "$ANTHROPIC_OAUTH_TOKEN" ] && export ANTHROPIC_OAUTH_TOKEN
+    fi
+
     export OMP_SANDBOX=1
 
     # Same config overlay as the Linux sandbox: no in-process auto-update and
@@ -643,50 +662,76 @@ if [ "$env_only" = 1 ]; then
     cleanup_paths+=("$overlay")
     printf 'update:\n  auto: false\nmcp:\n  shared: false\n' >"$overlay"
 
-    profile=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-seatbelt.XXXXXX") || {
-      warn "cannot create the Seatbelt profile"
+    # Each launch gets a private TMPDIR so a leftover sandboxed process cannot
+    # touch another launch's files. The profile is passed via -p, not a file.
+    seatbelt_tmp=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-tmp.XXXXXX") || {
+      warn "cannot create the sandbox temp dir"
       exit 1
     }
-    cleanup_paths+=("$profile")
+    cleanup_paths+=("$seatbelt_tmp")
+    chmod 700 "$seatbelt_tmp"
+    export TMPDIR="$seatbelt_tmp"
 
     # SBPL string literal. Seatbelt matches realpaths (/tmp is /private/tmp),
     # so canonicalise; a not-yet-created leaf keeps its canonical parent.
-    # Backslashes and double quotes are escaped.
-    sbpl_str() {
-      local p=$1 resolved parent base rest
-      case "$p" in
-      /*) ;;
-      *)
-        printf '"%s"' "$(printf '%s' "$p" | sed -e 's/[\\"]/\\&/g')"
+    # Backslashes and double quotes are escaped. Paths are cached because the
+    # same roots appear in read, write and socket rules.
+    declare -A path_cache=()
+    path_resolved=""
+    resolve_cached() {
+      local p=$1
+      if [ -n "${path_cache[$p]+x}" ]; then
+        path_resolved=${path_cache[$p]}
         return 0
-        ;;
-      esac
-      resolved=$(real_path "$p" 2>/dev/null) || resolved=""
-      if [ -z "$resolved" ]; then
-        parent=${p%/*}
-        base=${p##*/}
-        rest="/$base"
-        [ -n "$parent" ] || parent=/
-        while :; do
-          resolved=$(real_path "$parent" 2>/dev/null) || resolved=""
-          if [ -n "$resolved" ]; then
-            resolved="${resolved%/}$rest"
-            break
-          fi
-          [ "$parent" != "/" ] || break
-          base=${parent##*/}
-          rest="/$base$rest"
-          parent=${parent%/*}
-        done
-        [ -n "$resolved" ] || resolved=$p
       fi
-      printf '"%s"' "$(printf '%s' "$resolved" | sed -e 's/[\\"]/\\&/g')"
+      path_resolved=$(real_path "$p" 2>/dev/null) || path_resolved=""
+      path_cache[$p]=$path_resolved
+    }
+    sbpl_lit=""
+    sbpl_quote() {
+      local p=$1 parent base rest quoted
+      if [ "${p:0:1}" != / ]; then
+        path_resolved=$p
+      else
+        resolve_cached "$p"
+        if [ -z "$path_resolved" ]; then
+          parent=${p%/*}
+          base=${p##*/}
+          rest="/$base"
+          [ -n "$parent" ] || parent=/
+          while :; do
+            resolve_cached "$parent"
+            if [ -n "$path_resolved" ]; then
+              path_resolved="${path_resolved%/}$rest"
+              break
+            fi
+            [ "$parent" != "/" ] || break
+            base=${parent##*/}
+            rest="/$base$rest"
+            parent=${parent%/*}
+          done
+          [ -n "$path_resolved" ] || path_resolved=$p
+          path_cache[$p]=$path_resolved
+        fi
+      fi
+      quoted=${path_resolved//\\/\\\\}
+      quoted=${quoted//\"/\\\"}
+      sbpl_lit="\"$quoted\""
+    }
+    profile_text=""
+    add_rule() {
+      local fmt=$1 line
+      shift
+      printf -v line "$fmt" "$@"
+      profile_text+="$line"$'\n'
     }
 
-    home_real=$(real_path "$home_dir" 2>/dev/null) || home_real=$home_dir
+    resolve_cached "$home_dir"
+    home_real=${path_resolved:-$home_dir}
     human_gpg=$(env -u GNUPGHOME gpgconf --list-dirs homedir 2>/dev/null) || human_gpg=""
     [ -n "$human_gpg" ] || human_gpg="$home_dir/.gnupg"
-    human_gpg=$(real_path "$human_gpg" 2>/dev/null) || human_gpg="$home_real/.gnupg"
+    resolve_cached "$human_gpg"
+    human_gpg=${path_resolved:-$home_real/.gnupg}
 
     # Secret paths: denied after the read allowlist so they win inside it, and
     # refused as a cwd below. agent_config is readable (the agent's own creds)
@@ -708,7 +753,8 @@ if [ "$env_only" = 1 ]; then
     # system roots (/private, /Users, /private/var/folders) refused as well.
     cwd_bind=1
     [ -d "$PWD" ] || cwd_bind=0
-    pwd_real=$(real_path "$PWD" 2>/dev/null) || pwd_real=$PWD
+    resolve_cached "$PWD"
+    pwd_real=${path_resolved:-$PWD}
     case "$pwd_real" in
     "$home_real" | "$home_dir" | / | /Users | /private | /private/tmp | /private/var | \
       /private/var/folders/* | /tmp | /run | /dev | /proc | /sys | /usr | /etc | /opt)
@@ -717,7 +763,8 @@ if [ "$env_only" = 1 ]; then
     esac
     for secret in "${sb_secrets[@]}" "$agent_config" "$home_dir/.local"; do
       [ -n "$secret" ] || continue
-      s_real=$(real_path "$secret" 2>/dev/null) || s_real=$secret
+      resolve_cached "$secret"
+      s_real=${path_resolved:-$secret}
       for s in "$secret" "$s_real"; do
         [ -n "$s" ] || continue
         case "$pwd_real" in "$s" | "$s/"*) cwd_bind=0 ;; esac
@@ -725,116 +772,136 @@ if [ "$env_only" = 1 ]; then
       done
     done
 
+    sb_library_caches=(
+      "$home_dir/Library/Caches/uv" "$home_dir/Library/Caches/pip"
+      "$home_dir/Library/Caches/bun" "$home_dir/Library/Caches/go-build"
+      "$home_dir/Library/Caches/ms-playwright" "$home_dir/Library/Caches/omp"
+      "$home_dir/Library/Caches/codebase-memory-mcp"
+    )
     sb_roots=(
       "$dots_dir" "$home_dir/Projects" "$home_dir/go" "$home_dir/.omp"
       "$home_dir/.cache" "$home_dir/.bun" "$home_dir/.cargo" "$home_dir/.asdf"
       "$home_dir/.local" "$home_dir/.config/r3" "$home_dir/.oh-my-zsh"
-      "$home_dir/.agents" "$home_dir/.diagram-design" "$home_dir/Library/Caches"
+      "$home_dir/.agents" "$home_dir/.diagram-design" "${sb_library_caches[@]}"
     )
     cwd_mounted=0
     for root in "${sb_roots[@]}"; do
-      r_real=$(real_path "$root" 2>/dev/null) || r_real=""
+      resolve_cached "$root"
+      r_real=$path_resolved
       [ -n "$r_real" ] || continue
       case "$pwd_real/" in "$r_real/"*) cwd_mounted=1; break ;; esac
     done
 
     # Order matters: SBPL uses the last matching rule, so read/write denies come
     # before their allows, and the secret denies come after those allows.
-    {
-      printf '%s\n' '(version 1)' '(allow default)'
-      printf '(deny file-read-data (subpath %s))\n' "$(sbpl_str "$home_dir")"
-      printf '(allow file-read-data (literal %s))\n' "$(sbpl_str "$home_dir")"
-      printf '(allow file-read-data (literal %s))\n' "$(sbpl_str "$home_dir/.config")"
-      for p in "$dots_dir" "$home_dir/Projects" "$home_dir/go" "$home_dir/.omp" \
-        "$home_dir/.config/omp-agent" "$home_dir/.config/r3" "$home_dir/.cache" \
-        "$home_dir/.bun" "$home_dir/.cargo" "$home_dir/.asdf" "$home_dir/.local" \
-        "$home_dir/.oh-my-zsh" "$home_dir/.agents" "$home_dir/.diagram-design" \
-        "$home_dir/Library/Caches" "$agent_config"; do
-        [ -e "$p" ] || continue
-        printf '(allow file-read-data (subpath %s))\n' "$(sbpl_str "$p")"
-      done
-      if [ "$cwd_bind" = 1 ] && [ "$cwd_mounted" = 0 ]; then
-        printf '(allow file-read-data (subpath %s))\n' "$(sbpl_str "$pwd_real")"
-      fi
-      for p in "${sb_secrets[@]}"; do
-        [ -n "$p" ] || continue
-        printf '(deny file-read* (subpath %s))\n' "$(sbpl_str "$p")"
-      done
+    add_rule '(version 1)'
+    add_rule '(allow default)'
+    sbpl_quote "$home_dir"
+    add_rule '(deny file-read-data (subpath %s))' "$sbpl_lit"
+    add_rule '(allow file-read-data (literal %s))' "$sbpl_lit"
+    sbpl_quote "$home_dir/.config"
+    add_rule '(allow file-read-data (literal %s))' "$sbpl_lit"
+    for p in "${sb_roots[@]}" "$home_dir/.config/omp-agent" "$agent_config"; do
+      [ -e "$p" ] || continue
+      sbpl_quote "$p"
+      add_rule '(allow file-read-data (subpath %s))' "$sbpl_lit"
+    done
+    if [ "$cwd_bind" = 1 ] && [ "$cwd_mounted" = 0 ]; then
+      sbpl_quote "$pwd_real"
+      add_rule '(allow file-read-data (subpath %s))' "$sbpl_lit"
+    fi
+    for p in "${sb_secrets[@]}"; do
+      [ -n "$p" ] || continue
+      sbpl_quote "$p"
+      add_rule '(deny file-read* (subpath %s))' "$sbpl_lit"
+    done
 
-      printf '%s\n' '(deny file-write*)' \
-        '(allow file-write* (literal "/dev/null"))' \
-        '(allow file-write* (literal "/dev/tty"))'
-      printf '(allow file-write* (subpath %s))\n' "$(sbpl_str "${TMPDIR:-/tmp}")"
-      sb_writes=(
-        "$home_dir/.omp/agent" "$home_dir/.omp/logs" "$home_dir/.omp/cache"
-        "$home_dir/.omp/debug" "$home_dir/.omp/wt"
-        "$home_dir/.omp/snapcompact-savings.jsonl"
-        "$home_dir/.omp/run/session-owners" "$home_dir/.omp/run/mnemopi"
-        "$home_dir/.omp/run/daemon/modules/mcp"
-        "$home_dir/.config/r3" "$home_dir/Projects" "$home_dir/go"
-        "$home_dir/.cache/uv" "$home_dir/.cache/pip" "$home_dir/.cache/bun"
-        "$home_dir/.cache/go-build" "$home_dir/.cache/ms-playwright"
-        "$home_dir/.cache/omp" "$home_dir/.cache/codebase-memory-mcp"
-        "$home_dir/.bun/install/cache"
-        "$home_dir/.cargo/registry" "$home_dir/.cargo/git"
-        "$home_dir/.local/state" "$home_dir/.local/share/zoxide"
-        "$home_dir/.local/share/direnv"
-        "$home_dir/Library/Caches/uv" "$home_dir/Library/Caches/pip"
-        "$home_dir/Library/Caches/bun" "$home_dir/Library/Caches/go-build"
-        "$home_dir/Library/Caches/ms-playwright" "$home_dir/Library/Caches/omp"
-        "$home_dir/Library/Caches/codebase-memory-mcp"
-      )
-      [ "$plugins_rw" = 1 ] && sb_writes+=("$home_dir/.omp/plugins")
-      [ "$dots_rw" = 1 ] && sb_writes+=("$dots_dir")
-      if [ "$cwd_bind" = 1 ] && [ "$cwd_mounted" = 0 ]; then
-        sb_writes+=("$pwd_real")
-      fi
-      for p in "${sb_writes[@]}"; do
-        [ -e "$p" ] || continue
-        printf '(allow file-write* (subpath %s))\n' "$(sbpl_str "$p")"
-      done
+    add_rule '(deny file-write*)'
+    for p in /dev/null /dev/tty /dev/ptmx /dev/stdout /dev/stderr /dev/dtracehelper; do
+      add_rule '(allow file-write* (literal "%s"))' "$p"
+    done
+    add_rule '(allow file-write* (subpath "/dev/fd"))'
+    add_rule '(allow file-write* (regex #"^/dev/ttys[0-9]+$"))'
+    sbpl_quote "$seatbelt_tmp"
+    add_rule '(allow file-write* (subpath %s))' "$sbpl_lit"
+    sb_writes=(
+      "$home_dir/.omp/agent" "$home_dir/.omp/logs" "$home_dir/.omp/cache"
+      "$home_dir/.omp/debug" "$home_dir/.omp/wt"
+      "$home_dir/.omp/snapcompact-savings.jsonl"
+      "$home_dir/.omp/run/session-owners" "$home_dir/.omp/run/mnemopi"
+      "$home_dir/.omp/run/daemon/modules/mcp"
+      "$home_dir/.config/r3" "$home_dir/Projects" "$home_dir/go"
+      "$home_dir/.cache/uv" "$home_dir/.cache/pip" "$home_dir/.cache/bun"
+      "$home_dir/.cache/go-build" "$home_dir/.cache/ms-playwright"
+      "$home_dir/.cache/omp" "$home_dir/.cache/codebase-memory-mcp"
+      "$home_dir/.bun/install/cache"
+      "$home_dir/.cargo/registry" "$home_dir/.cargo/git"
+      "$home_dir/.local/state" "$home_dir/.local/share/zoxide"
+      "$home_dir/.local/share/direnv"
+      "${sb_library_caches[@]}"
+    )
+    [ "$plugins_rw" = 1 ] && sb_writes+=("$home_dir/.omp/plugins")
+    [ "$dots_rw" = 1 ] && sb_writes+=("$dots_dir")
+    if [ "$cwd_bind" = 1 ] && [ "$cwd_mounted" = 0 ]; then
+      sb_writes+=("$pwd_real")
+    fi
+    for p in "${sb_writes[@]}" "$gpg_home" "$gh_config_dir" "$agent_data"; do
+      [ -e "$p" ] || continue
+      sbpl_quote "$p"
+      add_rule '(allow file-write* (subpath %s))' "$sbpl_lit"
+    done
 
-      # Final write denies win inside any writable root above.
-      printf '(deny file-write* (subpath %s))\n' "$(sbpl_str "$dots_dir/.config/gh")"
-      printf '(deny file-write* (subpath %s))\n' "$(sbpl_str "$agent_config")"
-      for f in update-stamp update.log update.lock; do
-        printf '(deny file-write* (subpath %s))\n' "$(sbpl_str "$home_dir/.cache/omp/$f")"
-      done
-      for p in "${sb_secrets[@]}"; do
-        [ -n "$p" ] || continue
-        printf '(deny file-write* (subpath %s))\n' "$(sbpl_str "$p")"
-      done
+    # Final write denies win inside any writable root above.
+    sbpl_quote "$dots_dir/.config/gh"
+    add_rule '(deny file-write* (subpath %s))' "$sbpl_lit"
+    sbpl_quote "$agent_config"
+    add_rule '(deny file-write* (subpath %s))' "$sbpl_lit"
+    for f in update-stamp update.log update.lock; do
+      sbpl_quote "$home_dir/.cache/omp/$f"
+      add_rule '(deny file-write* (subpath %s))' "$sbpl_lit"
+    done
+    for p in "${sb_secrets[@]}"; do
+      [ -n "$p" ] || continue
+      sbpl_quote "$p"
+      add_rule '(deny file-write* (subpath %s))' "$sbpl_lit"
+    done
 
-      # Keychain, LaunchServices/AppleEvents and process-exec escapes. General
-      # network stays allowed: omp needs it.
-      printf '%s\n' \
-        '(deny mach-lookup (global-name "com.apple.SecurityServer"))' \
-        '(deny mach-lookup (global-name-prefix "com.apple.coreservices."))' \
-        '(deny mach-lookup (global-name-prefix "com.apple.lsd."))' \
-        '(deny mach-lookup (global-name "com.apple.appleeventsd"))' \
-        '(deny appleevent-send)' \
-        '(deny process-exec (literal "/bin/launchctl"))' \
-        '(deny process-exec (literal "/usr/bin/open"))' \
-        '(deny process-exec (literal "/usr/bin/osascript"))' \
-        '(deny process-exec (literal "/usr/bin/sudo"))' \
-        '(deny process-exec (literal "/usr/bin/su"))'
-      if [ -n "$human_ssh_sock" ]; then
-        printf '(deny network-outbound (remote unix-socket (path %s)))\n' "$(sbpl_str "$human_ssh_sock")"
-      fi
-    } >"$profile"
-    chmod 600 "$profile"
+    # Unix-socket connects are network-outbound, not file accesses; deny the
+    # human agent sockets by path. General network stays allowed: omp needs it.
+    for p in "${sb_secrets[@]}" \
+      "$home_dir/Library/Group Containers" "$home_dir/Library/Containers"; do
+      [ -n "$p" ] || continue
+      sbpl_quote "$p"
+      add_rule '(deny network-outbound (remote unix-socket (subpath %s)))' "$sbpl_lit"
+    done
+    if [ -n "$human_ssh_sock" ]; then
+      sbpl_quote "$human_ssh_sock"
+      add_rule '(deny network-outbound (remote unix-socket (path %s)))' "$sbpl_lit"
+    fi
+    add_rule '(deny network-outbound (remote unix-socket (regex #"^/private/tmp/com\.apple\.launchd\.[^/]+/Listeners")))'
 
-    if ! "$sandbox_exec" -f "$profile" -- /usr/bin/true; then
+    # Keychain, LaunchServices/AppleEvents and direct process-exec escapes.
+    add_rule '(deny mach-lookup (global-name "com.apple.SecurityServer"))'
+    add_rule '(deny mach-lookup (global-name-prefix "com.apple.coreservices."))'
+    add_rule '(deny mach-lookup (global-name-prefix "com.apple.lsd."))'
+    add_rule '(deny mach-lookup (global-name "com.apple.appleeventsd"))'
+    add_rule '(deny appleevent-send)'
+    for p in /bin/launchctl /usr/bin/launchctl /usr/bin/open /usr/bin/osascript \
+      /usr/bin/sudo /usr/bin/su; do
+      add_rule '(deny process-exec (literal "%s"))' "$p"
+    done
+
+    if ! "$sandbox_exec" -p "$profile_text" -- /usr/bin/true; then
       warn "the macOS Seatbelt sandbox could not start; refusing to run omp unsandboxed"
       warn "fix sandbox-exec, or set OMP_NO_SANDBOX=1 to run omp directly"
       exit 125
     fi
 
     if [ -n "${OMP_SANDBOX_EXEC:-}" ]; then
-      "$sandbox_exec" -f "$profile" -- bash -c "$OMP_SANDBOX_EXEC"
+      "$sandbox_exec" -p "$profile_text" -- bash -c "$OMP_SANDBOX_EXEC"
       exit $?
     fi
-    "$sandbox_exec" -f "$profile" -- "$real_omp" --config "$overlay" "$@"
+    "$sandbox_exec" -p "$profile_text" -- "$real_omp" --config "$overlay" "$@"
     exit $?
   fi
 

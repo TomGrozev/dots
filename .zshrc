@@ -7,6 +7,11 @@ if [[ -z "$ZELLIJ" && -z "$REX_SESSION" && -z "$REX_BLOCK" ]] && [[ "${ZELLIJ_AU
   exit
 fi
 
+# ~/.local/bin must stay ahead of Homebrew: .zprofile's brew shellenv runs
+# after .zshenv and prepends /opt/homebrew/bin, which would shadow the
+# omp-sandbox wrapper with Homebrew's omp.
+export PATH="$HOME/.local/bin:$PATH"
+
 # Enable Powerlevel10k instant prompt. Should stay close to the top of ~/.zshrc.
 # Initialization code that may require console input (password prompts, [y/n]
 # confirmations, etc.) must go above this block; everything else may go below.

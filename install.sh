@@ -1262,6 +1262,13 @@ if { [ "$UNAME_OS" = "linux" ] || [ "$UNAME_OS" = "darwin" ]; } && [ "$AGENT_POD
     rm -f "$LOCAL_BIN/omp"
   fi
   link_entry "$DOTFILES_DIR/bin/omp-sandbox" "$LOCAL_BIN/omp" "~/.local/bin/omp"
+  if [ "$UNAME_OS" = "darwin" ]; then
+    omp_path=$(command -v omp 2>/dev/null || true)
+    if [ -n "$omp_path" ] &&
+      [ "$(readlink -f "$omp_path" 2>/dev/null)" != "$(readlink -f "$DOTFILES_DIR/bin/omp-sandbox")" ]; then
+      echo "  WARNING: omp on PATH resolves to $omp_path, not ~/.local/bin/omp; the sandbox wrapper is shadowed (check ~/.zprofile PATH order)"
+    fi
+  fi
 else
   if [ -L "$LOCAL_BIN/omp" ] && [ "$(readlink -f "$LOCAL_BIN/omp" 2>/dev/null)" = "$DOTFILES_DIR/bin/omp-sandbox" ]; then
     rm -f "$LOCAL_BIN/omp"
