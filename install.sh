@@ -1242,9 +1242,10 @@ if [ "$UNAME_OS" = "linux" ]; then
   fi
 fi
 
-# --- Install the sandboxed omp wrapper (Linux hosts and devcontainers) ---
-# The wrapper runs omp as the sandboxed agent identity on plain Linux hosts and
-# in Coder devcontainers, which get ~/.config/omp-agent from Coder user secrets.
+# --- Install the sandboxed omp wrapper (Linux hosts, devcontainers, and macOS hosts) ---
+# The wrapper runs omp as the sandboxed agent identity on plain Linux hosts
+# (bubblewrap) and macOS hosts (Seatbelt/sandbox-exec), and in Coder
+# devcontainers, which get ~/.config/omp-agent from Coder user secrets.
 # The agent pod stays excluded: it runs headless omp
 # with a baked identity and an image-owned toolchain. The wrapper owns
 # ~/.local/bin/omp itself; an excluded environment leaves a real or
@@ -1256,7 +1257,7 @@ fi
 rm -f "$LOCAL_BIN/sandbox/omp"
 rmdir "$LOCAL_BIN/sandbox" 2>/dev/null || true
 
-if [ "$UNAME_OS" = "linux" ] && [ "$AGENT_POD" != "true" ]; then
+if { [ "$UNAME_OS" = "linux" ] || [ "$UNAME_OS" = "darwin" ]; } && [ "$AGENT_POD" != "true" ]; then
   if [ -x "$OMP_REAL" ] && [ -f "$LOCAL_BIN/omp" ] && [ ! -L "$LOCAL_BIN/omp" ]; then
     rm -f "$LOCAL_BIN/omp"
   fi
@@ -1268,12 +1269,12 @@ else
   fi
 fi
 
-# --- Agent forge identities (plain Linux hosts only) ---
+# --- Agent forge identities (plain Linux and macOS hosts) ---
 # The sandbox reads the agents' GitHub and Forgejo credentials from
 # ~/.config/omp-agent. Only a person can create the accounts and tokens, so the
 # wizard runs only when a terminal is attached; the scheduled update check runs
 # install.sh without one and only prints the hint.
-if [ "$UNAME_OS" = "linux" ] && [ "$AGENT_POD" != "true" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
+if { [ "$UNAME_OS" = "linux" ] || [ "$UNAME_OS" = "darwin" ]; } && [ "$AGENT_POD" != "true" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
   agent_config_dir="${OMP_AGENT_CONFIG_DIR:-$HOME/.config/omp-agent}"
   if [ ! -f "$agent_config_dir/config.json" ]; then
     if [ -t 0 ] && [ -t 1 ]; then

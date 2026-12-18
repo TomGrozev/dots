@@ -2,15 +2,20 @@
 
 # omp-sandbox: run omp with the agent identity rather than the human's.
 #
-# On a plain Linux host this is a bubblewrap sandbox. In a Coder devcontainer
-# (DEVCONTAINER=true) the pod's seccomp policy blocks user namespaces, so bwrap
-# cannot start; the container is the boundary and this script launches only
-# omp's process tree with a per-launch agent environment, leaving the
-# interactive human shell untouched.
+# Three modes. On a plain Linux host this is a bubblewrap sandbox. In a Coder
+# devcontainer (DEVCONTAINER=true) the pod's seccomp policy blocks user
+# namespaces, so bwrap cannot start; the container is the boundary and this
+# script launches only omp's process tree with a per-launch agent environment,
+# leaving the interactive human shell untouched. On macOS the same env-only
+# launch runs under Seatbelt (sandbox-exec, deprecated but present): there is
+# no mount namespace or tmpfs, so home data is hidden by an SBPL read
+# allowlist, the host Keychain, LaunchServices and the SSH agent socket are
+# denied, and a missing or failing sandbox-exec fails closed rather than
+# running omp unsandboxed.
 #
 # The goal is credential isolation, not a full jail. The agent commits and
 # pushes as its own bot identity on a branch and opens a pull request; merging
-# that PR in the forge web UI is the human's sign-off. Neither mode holds a key
+# that PR in the forge web UI is the human's sign-off. No mode holds a key
 # that could sign as the human: no writable human keyring, no D-Bus session
 # bus, no SSH agent, no ~/.config/gh and no token for any account but the
 # agent's own.
@@ -57,9 +62,35 @@
 # a devcontainer; omp started through this wrapper still uses the agent's own
 # identity.
 #
-# Runs on bash 4+ (Linux only; macOS has no bubblewrap).
+# Runs on bash 4+ (macOS ships bash 3.2; the script re-execs under Homebrew
+# bash when needed). Modes: Linux bubblewrap, Coder devcontainer env-only,
+# macOS Seatbelt.
 
 set -u
+
+os=$(uname -s)
+
+# The shared code below uses bash 4+ features (mapfile, ${!GIT_@}), but macOS
+# ships bash 3.2. Re-exec under a newer bash when one is installed; fail closed
+# otherwise. Everything here must parse under bash 3.2.
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+  if [ -n "${OMP_SANDBOX_REEXEC:-}" ]; then
+    printf 'omp-sandbox: bash 4+ is required (re-exec landed on %s)\n' "${BASH_VERSION:-unknown}" >&2
+    exit 126
+  fi
+  reexec_bash=""
+  for candidate in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    if [ -x "$candidate" ]; then
+      reexec_bash=$candidate
+      break
+    fi
+  done
+  if [ -z "$reexec_bash" ]; then
+    printf 'omp-sandbox: bash 4+ is required (found %s); install bash at /opt/homebrew/bin/bash or /usr/local/bin/bash\n' "${BASH_VERSION:-unknown}" >&2
+    exit 126
+  fi
+  OMP_SANDBOX_REEXEC=1 exec "$reexec_bash" "$0" "$@"
+fi
 
 # On-demand embedding runtime: omp installs fastembed, whose onnxruntime-node
 # postinstall downloads a CUDA build from GitHub unless told to skip. That
@@ -72,7 +103,30 @@ export ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 
 warn() { printf 'omp-sandbox: %s\n' "$*" >&2; }
 
-script_path=$(readlink -f "$0") || {
+# Resolve a path through symlinks portably: GNU readlink -f, then realpath
+# (macOS /bin/realpath), then cd -P for an existing directory. Prints nothing
+# and returns 1 when the path cannot be resolved.
+real_path() {
+  local path=${1:-} out
+  [ -n "$path" ] || return 1
+  out=$(readlink -f -- "$path" 2>/dev/null) && [ -n "$out" ] && {
+    printf '%s\n' "$out"
+    return 0
+  }
+  out=$(realpath -- "$path" 2>/dev/null) && [ -n "$out" ] && {
+    printf '%s\n' "$out"
+    return 0
+  }
+  if [ -d "$path" ]; then
+    out=$(cd -P -- "$path" 2>/dev/null && pwd -P) && [ -n "$out" ] && {
+      printf '%s\n' "$out"
+      return 0
+    }
+  fi
+  return 1
+}
+
+script_path=$(real_path "$0") || {
   warn "cannot resolve own path"
   exit 1
 }
@@ -92,7 +146,7 @@ if [ ! -f "$real_omp" ] || [ ! -x "$real_omp" ]; then
     candidate="$dir/omp"
     [ -x "$candidate" ] || continue
     [ -d "$candidate" ] && continue
-    if [ "$(readlink -f "$candidate" 2>/dev/null)" = "$script_path" ]; then
+    if [ "$(real_path "$candidate" 2>/dev/null)" = "$script_path" ]; then
       continue
     fi
     real_omp="$candidate"
@@ -152,7 +206,7 @@ update_auto_enabled() {
 # inside the sandbox that reaches this wrapper again; OMP_SANDBOX_EXEC is a
 # probe. Both must skip it.
 omp_host_update() {
-  local cache_dir stamp interval last now update_path
+  local cache_dir stamp interval last now update_path update_cmd
   cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/omp
   stamp=$cache_dir/update-stamp
   interval=${OMP_UPDATE_INTERVAL:-86400}
@@ -175,13 +229,22 @@ omp_host_update() {
   # Claim the slot before forking, so parallel launches update once. A failed
   # attempt waits a full interval instead of retrying on every launch.
   printf '%s\n' "$now" >"$stamp" || return 0
+  # GNU timeout is not on macOS; Homebrew coreutils installs gtimeout there.
+  # With neither, run the update unbounded.
+  if command -v timeout >/dev/null 2>&1; then
+    update_cmd=(timeout 1800 "$real_omp" update)
+  elif command -v gtimeout >/dev/null 2>&1; then
+    update_cmd=(gtimeout 1800 "$real_omp" update)
+  else
+    update_cmd=("$real_omp" update)
+  fi
   if command -v flock >/dev/null 2>&1; then
     (
       flock -n 9 || exit 0
-      PATH="$update_path" timeout 1800 "$real_omp" update >>"$cache_dir/update.log" 2>&1 || true
+      PATH="$update_path" "${update_cmd[@]}" >>"$cache_dir/update.log" 2>&1 || true
     ) 9>"$cache_dir/update.lock" </dev/null >/dev/null 2>&1 &
   else
-    PATH="$update_path" timeout 1800 "$real_omp" update >>"$cache_dir/update.log" 2>&1 </dev/null >/dev/null 2>&1 &
+    PATH="$update_path" "${update_cmd[@]}" >>"$cache_dir/update.log" 2>&1 </dev/null >/dev/null 2>&1 &
   fi
 }
 
@@ -284,7 +347,11 @@ sweep_stale_tmp() {
     case "$pid" in '' | *[!0-9]*) continue ;; esac
     [ "$pid" = "$$" ] && continue
     kill -0 "$pid" 2>/dev/null && continue
-    mtime=$(stat -c %Y "$dir" 2>/dev/null) || continue
+    if [ "$os" = "Darwin" ]; then
+      mtime=$(stat -f %m "$dir" 2>/dev/null) || continue
+    else
+      mtime=$(stat -c %Y "$dir" 2>/dev/null) || continue
+    fi
     [ $((now - mtime)) -gt 86400 ] || continue
     rm -rf -- "$dir"
   done
@@ -338,10 +405,10 @@ load_signing_key() {
   printf '%s\n' "$fpr"
 }
 
-# Both modes need the same per-launch agent environment: a private keyring,
+# Every mode needs the same per-launch agent environment: a private keyring,
 # staged ssh key, generated git wiring and a global git config. Only the paths
 # the omp process sees differ: fixed /run paths inside the host sandbox, the
-# real temp paths in a devcontainer.
+# real paths in a devcontainer or macOS Seatbelt.
 resolve_agent_identity
 forgejo_agent=$agent_config/forgejo
 gh_gnupg=$agent_config/github/gnupg
@@ -378,8 +445,17 @@ else
 fi
 
 devcontainer=0
+seatbelt=0
 if [ "${DEVCONTAINER:-}" = "true" ]; then
   devcontainer=1
+elif [ "$os" = "Darwin" ]; then
+  seatbelt=1
+fi
+# devcontainer and seatbelt share the env-only launch: no mount namespace, so
+# the agent identity is wired from the real paths rather than /run bind mounts.
+env_only=0
+if [ "$devcontainer" = 1 ] || [ "$seatbelt" = 1 ]; then
+  env_only=1
   visible_creds=$agent_config
 else
   visible_creds=/run/omp-agent
@@ -390,7 +466,7 @@ agent_wiring=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-git.XXXXXX") || {
   exit 1
 }
 cleanup_paths+=("$agent_wiring")
-if [ "$devcontainer" = 1 ]; then
+if [ "$env_only" = 1 ]; then
   visible_git=$agent_wiring
 else
   visible_git=/run/omp-agent-git
@@ -420,7 +496,7 @@ wiring_args=(
   --github-email "$gh_email"
 )
 [ -n "$gh_key" ] && wiring_args+=(--github-key "$gh_key")
-[ "$devcontainer" = 1 ] || wiring_args+=(--gpg-program /run/omp-sandbox-bin/gpg-omp-agent)
+[ "$env_only" = 1 ] || wiring_args+=(--gpg-program /run/omp-sandbox-bin/gpg-omp-agent)
 if [ -n "$fj_user" ] && [ -n "$fj_host" ]; then
   wiring_args+=(--forgejo-host "$fj_host" --forgejo-user "$fj_user")
   [ -n "$fj_ssh_host" ] && wiring_args+=(--forgejo-ssh-host "$fj_ssh_host")
@@ -462,7 +538,7 @@ cleanup_paths+=("$gitconfig")
     "	path = $visible_git/gitconfig"
   # Outside the sandbox the human ssh config and forwarded agent exist, so pin
   # git's ssh to the generated config (or fail) instead of inheriting them.
-  if [ "$devcontainer" = 1 ]; then
+  if [ "$env_only" = 1 ]; then
     if [ -f "$agent_wiring/ssh-config" ]; then
       printf '%s\n' \
         '[core]' \
@@ -475,10 +551,19 @@ cleanup_paths+=("$gitconfig")
   fi
 } >"$gitconfig"
 
+# The Seatbelt profile denies the host SSH agent socket by its real path;
+# capture it before the env-only block unsets SSH_AUTH_SOCK.
+human_ssh_sock=""
+if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+  human_ssh_sock=$(real_path "$SSH_AUTH_SOCK" 2>/dev/null) || human_ssh_sock=""
+fi
+
 # In a devcontainer the pod's seccomp policy blocks user namespaces, so bwrap
 # cannot start. The container is the boundary; launch only omp's process tree
 # with the agent environment exported, leaving the human shell untouched.
-if [ "$devcontainer" = 1 ]; then
+# macOS Seatbelt uses the same env-only launch and wraps the run in an SBPL
+# profile that isolates the home directory and host credentials.
+if [ "$env_only" = 1 ]; then
   shim_dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-bin.XXXXXX") || {
     warn "cannot create the agent bin shim"
     exit 1
@@ -538,6 +623,220 @@ if [ "$devcontainer" = 1 ]; then
     fi
   fi
   [ -d "$agent_config" ] && export OMP_AGENT_CONFIG_DIR="$agent_config"
+
+  if [ "$seatbelt" = 1 ]; then
+    sandbox_exec=$(command -v sandbox-exec 2>/dev/null) || sandbox_exec=""
+    [ -n "$sandbox_exec" ] || sandbox_exec=/usr/bin/sandbox-exec
+    if [ ! -x "$sandbox_exec" ]; then
+      warn "sandbox-exec is required for macOS Seatbelt but was not found/executable ($sandbox_exec)"
+      warn "refusing to run omp unsandboxed; set OMP_NO_SANDBOX=1 to run it directly"
+      exit 126
+    fi
+    export OMP_SANDBOX=1
+
+    # Same config overlay as the Linux sandbox: no in-process auto-update and
+    # no shared MCP daemon.
+    overlay=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-config.XXXXXX") || {
+      warn "cannot create the sandbox config overlay"
+      exit 1
+    }
+    cleanup_paths+=("$overlay")
+    printf 'update:\n  auto: false\nmcp:\n  shared: false\n' >"$overlay"
+
+    profile=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-seatbelt.XXXXXX") || {
+      warn "cannot create the Seatbelt profile"
+      exit 1
+    }
+    cleanup_paths+=("$profile")
+
+    # SBPL string literal. Seatbelt matches realpaths (/tmp is /private/tmp),
+    # so canonicalise; a not-yet-created leaf keeps its canonical parent.
+    # Backslashes and double quotes are escaped.
+    sbpl_str() {
+      local p=$1 resolved parent base rest
+      case "$p" in
+      /*) ;;
+      *)
+        printf '"%s"' "$(printf '%s' "$p" | sed -e 's/[\\"]/\\&/g')"
+        return 0
+        ;;
+      esac
+      resolved=$(real_path "$p" 2>/dev/null) || resolved=""
+      if [ -z "$resolved" ]; then
+        parent=${p%/*}
+        base=${p##*/}
+        rest="/$base"
+        [ -n "$parent" ] || parent=/
+        while :; do
+          resolved=$(real_path "$parent" 2>/dev/null) || resolved=""
+          if [ -n "$resolved" ]; then
+            resolved="${resolved%/}$rest"
+            break
+          fi
+          [ "$parent" != "/" ] || break
+          base=${parent##*/}
+          rest="/$base$rest"
+          parent=${parent%/*}
+        done
+        [ -n "$resolved" ] || resolved=$p
+      fi
+      printf '"%s"' "$(printf '%s' "$resolved" | sed -e 's/[\\"]/\\&/g')"
+    }
+
+    home_real=$(real_path "$home_dir" 2>/dev/null) || home_real=$home_dir
+    human_gpg=$(env -u GNUPGHOME gpgconf --list-dirs homedir 2>/dev/null) || human_gpg=""
+    [ -n "$human_gpg" ] || human_gpg="$home_dir/.gnupg"
+    human_gpg=$(real_path "$human_gpg" 2>/dev/null) || human_gpg="$home_real/.gnupg"
+
+    # Secret paths: denied after the read allowlist so they win inside it, and
+    # refused as a cwd below. agent_config is readable (the agent's own creds)
+    # but never writable.
+    sb_secrets=(
+      "$dots_dir/.config/gh"
+      "$home_dir/.config/gh"
+      "$home_dir/.config/git-bot-identity"
+      "$home_dir/.ssh"
+      "$home_dir/.gnupg"
+      "$home_dir/.cc-safety-net"
+      "$home_dir/.local/share/forgejo-cli"
+      "$home_dir/.local/share/keyrings"
+      "$home_dir/Library/Keychains"
+      "$human_gpg"
+    )
+
+    # cwd handling mirrors the Linux mode: the same tree rules, with macOS
+    # system roots (/private, /Users, /private/var/folders) refused as well.
+    cwd_bind=1
+    [ -d "$PWD" ] || cwd_bind=0
+    pwd_real=$(real_path "$PWD" 2>/dev/null) || pwd_real=$PWD
+    case "$pwd_real" in
+    "$home_real" | "$home_dir" | / | /Users | /private | /private/tmp | /private/var | \
+      /private/var/folders/* | /tmp | /run | /dev | /proc | /sys | /usr | /etc | /opt)
+      cwd_bind=0
+      ;;
+    esac
+    for secret in "${sb_secrets[@]}" "$agent_config" "$home_dir/.local"; do
+      [ -n "$secret" ] || continue
+      s_real=$(real_path "$secret" 2>/dev/null) || s_real=$secret
+      for s in "$secret" "$s_real"; do
+        [ -n "$s" ] || continue
+        case "$pwd_real" in "$s" | "$s/"*) cwd_bind=0 ;; esac
+        case "$s/" in "$pwd_real/"*) cwd_bind=0 ;; esac
+      done
+    done
+
+    sb_roots=(
+      "$dots_dir" "$home_dir/Projects" "$home_dir/go" "$home_dir/.omp"
+      "$home_dir/.cache" "$home_dir/.bun" "$home_dir/.cargo" "$home_dir/.asdf"
+      "$home_dir/.local" "$home_dir/.config/r3" "$home_dir/.oh-my-zsh"
+      "$home_dir/.agents" "$home_dir/.diagram-design" "$home_dir/Library/Caches"
+    )
+    cwd_mounted=0
+    for root in "${sb_roots[@]}"; do
+      r_real=$(real_path "$root" 2>/dev/null) || r_real=""
+      [ -n "$r_real" ] || continue
+      case "$pwd_real/" in "$r_real/"*) cwd_mounted=1; break ;; esac
+    done
+
+    # Order matters: SBPL uses the last matching rule, so read/write denies come
+    # before their allows, and the secret denies come after those allows.
+    {
+      printf '%s\n' '(version 1)' '(allow default)'
+      printf '(deny file-read-data (subpath %s))\n' "$(sbpl_str "$home_dir")"
+      printf '(allow file-read-data (literal %s))\n' "$(sbpl_str "$home_dir")"
+      printf '(allow file-read-data (literal %s))\n' "$(sbpl_str "$home_dir/.config")"
+      for p in "$dots_dir" "$home_dir/Projects" "$home_dir/go" "$home_dir/.omp" \
+        "$home_dir/.config/omp-agent" "$home_dir/.config/r3" "$home_dir/.cache" \
+        "$home_dir/.bun" "$home_dir/.cargo" "$home_dir/.asdf" "$home_dir/.local" \
+        "$home_dir/.oh-my-zsh" "$home_dir/.agents" "$home_dir/.diagram-design" \
+        "$home_dir/Library/Caches" "$agent_config"; do
+        [ -e "$p" ] || continue
+        printf '(allow file-read-data (subpath %s))\n' "$(sbpl_str "$p")"
+      done
+      if [ "$cwd_bind" = 1 ] && [ "$cwd_mounted" = 0 ]; then
+        printf '(allow file-read-data (subpath %s))\n' "$(sbpl_str "$pwd_real")"
+      fi
+      for p in "${sb_secrets[@]}"; do
+        [ -n "$p" ] || continue
+        printf '(deny file-read* (subpath %s))\n' "$(sbpl_str "$p")"
+      done
+
+      printf '%s\n' '(deny file-write*)' \
+        '(allow file-write* (literal "/dev/null"))' \
+        '(allow file-write* (literal "/dev/tty"))'
+      printf '(allow file-write* (subpath %s))\n' "$(sbpl_str "${TMPDIR:-/tmp}")"
+      sb_writes=(
+        "$home_dir/.omp/agent" "$home_dir/.omp/logs" "$home_dir/.omp/cache"
+        "$home_dir/.omp/debug" "$home_dir/.omp/wt"
+        "$home_dir/.omp/snapcompact-savings.jsonl"
+        "$home_dir/.omp/run/session-owners" "$home_dir/.omp/run/mnemopi"
+        "$home_dir/.omp/run/daemon/modules/mcp"
+        "$home_dir/.config/r3" "$home_dir/Projects" "$home_dir/go"
+        "$home_dir/.cache/uv" "$home_dir/.cache/pip" "$home_dir/.cache/bun"
+        "$home_dir/.cache/go-build" "$home_dir/.cache/ms-playwright"
+        "$home_dir/.cache/omp" "$home_dir/.cache/codebase-memory-mcp"
+        "$home_dir/.bun/install/cache"
+        "$home_dir/.cargo/registry" "$home_dir/.cargo/git"
+        "$home_dir/.local/state" "$home_dir/.local/share/zoxide"
+        "$home_dir/.local/share/direnv"
+        "$home_dir/Library/Caches/uv" "$home_dir/Library/Caches/pip"
+        "$home_dir/Library/Caches/bun" "$home_dir/Library/Caches/go-build"
+        "$home_dir/Library/Caches/ms-playwright" "$home_dir/Library/Caches/omp"
+        "$home_dir/Library/Caches/codebase-memory-mcp"
+      )
+      [ "$plugins_rw" = 1 ] && sb_writes+=("$home_dir/.omp/plugins")
+      [ "$dots_rw" = 1 ] && sb_writes+=("$dots_dir")
+      if [ "$cwd_bind" = 1 ] && [ "$cwd_mounted" = 0 ]; then
+        sb_writes+=("$pwd_real")
+      fi
+      for p in "${sb_writes[@]}"; do
+        [ -e "$p" ] || continue
+        printf '(allow file-write* (subpath %s))\n' "$(sbpl_str "$p")"
+      done
+
+      # Final write denies win inside any writable root above.
+      printf '(deny file-write* (subpath %s))\n' "$(sbpl_str "$dots_dir/.config/gh")"
+      printf '(deny file-write* (subpath %s))\n' "$(sbpl_str "$agent_config")"
+      for f in update-stamp update.log update.lock; do
+        printf '(deny file-write* (subpath %s))\n' "$(sbpl_str "$home_dir/.cache/omp/$f")"
+      done
+      for p in "${sb_secrets[@]}"; do
+        [ -n "$p" ] || continue
+        printf '(deny file-write* (subpath %s))\n' "$(sbpl_str "$p")"
+      done
+
+      # Keychain, LaunchServices/AppleEvents and process-exec escapes. General
+      # network stays allowed: omp needs it.
+      printf '%s\n' \
+        '(deny mach-lookup (global-name "com.apple.SecurityServer"))' \
+        '(deny mach-lookup (global-name-prefix "com.apple.coreservices."))' \
+        '(deny mach-lookup (global-name-prefix "com.apple.lsd."))' \
+        '(deny mach-lookup (global-name "com.apple.appleeventsd"))' \
+        '(deny appleevent-send)' \
+        '(deny process-exec (literal "/bin/launchctl"))' \
+        '(deny process-exec (literal "/usr/bin/open"))' \
+        '(deny process-exec (literal "/usr/bin/osascript"))' \
+        '(deny process-exec (literal "/usr/bin/sudo"))' \
+        '(deny process-exec (literal "/usr/bin/su"))'
+      if [ -n "$human_ssh_sock" ]; then
+        printf '(deny network-outbound (remote unix-socket (path %s)))\n' "$(sbpl_str "$human_ssh_sock")"
+      fi
+    } >"$profile"
+    chmod 600 "$profile"
+
+    if ! "$sandbox_exec" -f "$profile" -- /usr/bin/true; then
+      warn "the macOS Seatbelt sandbox could not start; refusing to run omp unsandboxed"
+      warn "fix sandbox-exec, or set OMP_NO_SANDBOX=1 to run omp directly"
+      exit 125
+    fi
+
+    if [ -n "${OMP_SANDBOX_EXEC:-}" ]; then
+      "$sandbox_exec" -f "$profile" -- bash -c "$OMP_SANDBOX_EXEC"
+      exit $?
+    fi
+    "$sandbox_exec" -f "$profile" -- "$real_omp" --config "$overlay" "$@"
+    exit $?
+  fi
 
   if [ -n "${OMP_SANDBOX_EXEC:-}" ]; then
     bash -c "$OMP_SANDBOX_EXEC"
@@ -856,7 +1155,7 @@ cwd_bind=1
 # Resolve the physical path: a cwd that is a symlinked dotfile (~/.config/nvim
 # -> the dots checkout) must inherit the target tree's access, not get a fresh
 # rw bind over a read-only mount or a secret directory.
-pwd_real=$(readlink -f "$PWD" 2>/dev/null) || pwd_real=$PWD
+pwd_real=$(real_path "$PWD" 2>/dev/null) || pwd_real=$PWD
 case "$pwd_real" in
 "$home_dir" | / | /home | /tmp | /run | /dev | /proc | /sys | /usr | /etc | /opt) cwd_bind=0 ;;
 esac
@@ -905,7 +1204,7 @@ scan_dots_links() {
     esac
     case "$target" in
     /*) ;;
-    *) target=$(readlink -f "$link" 2>/dev/null) || continue ;;
+    *) target=$(real_path "$link" 2>/dev/null) || continue ;;
     esac
     case "$target" in
     "$dots_dir" | "$dots_dir/"*) ;;

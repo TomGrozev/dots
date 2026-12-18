@@ -73,16 +73,17 @@ Forge detection: a remote URL whose host is `github.com` is GitHub; a host equal
 
 The commit email is `<id>+<user>@users.noreply.github.com`, which links the commits to the account. The wrapper copies or imports the keyring into a private temp dir so gpg can write there, and configures git to sign with the fingerprint of the key in that keyring.
 
-`bin/omp-sandbox` is installed as `~/.local/bin/omp` on plain Linux hosts and in Coder devcontainers, running omp as the agent identity:
+`bin/omp-sandbox` is installed as `~/.local/bin/omp` on Linux and macOS hosts and in Coder devcontainers, running omp as the agent identity:
 
-- **Plain Linux host**: omp runs inside a bubblewrap sandbox, with the agent keyring copied/imported into the sandbox and the human keyring, SSH agent and `~/.config/gh` out of reach.
+- **Linux host**: omp runs inside a bubblewrap sandbox, with the agent keyring copied/imported into the sandbox and the human keyring, SSH agent and `~/.config/gh` out of reach.
+- **macOS host**: macOS has no mount or user namespaces, so bubblewrap cannot run; the wrapper instead applies a Seatbelt profile through `/usr/bin/sandbox-exec` (deprecated by Apple, so the wrapper probes it and fails closed rather than running omp unsandboxed). The profile hides the home directory except allowlisted trees (agent state, toolchain caches, projects, and the dots checkout read-only), keeps the human keyring, `~/.ssh`, `~/.config/gh`, the Keychain, LaunchServices/Apple Events and the SSH agent out of reach, and denies writes outside allowlisted state/cache/project/temp paths. It uses the same per-launch agent environment as a devcontainer; omp itself stays Homebrew-managed.
 - **Coder devcontainer**: the pod's seccomp/capability policy blocks user namespaces, so the wrapper does not use bubblewrap. It launches only the omp process tree with a per-launch agent environment: a temp `GNUPGHOME` built from `~/.config/omp-agent` (populated from Coder user secrets), a generated `GIT_CONFIG_GLOBAL` including human `~/.gitconfig` plus agent wiring, the agent `GH_TOKEN`/gh config, and an `fj` shim using the agent login. Interactive shells and their files are untouched; missing or invalid config falls back to `omp-agent` with signing off, never the human identity.
 
 In a devcontainer the interactive shell outside omp keeps the human identity. `coder ssh -A -G <workspace>` forwards the human's SSH agent and GPG for signing there; omp started through `omp-sandbox` still uses only the agent identity and does not see that forwarded agent.
 
 ## Setup
 
-Run `bin/agent-forge-setup` on the machine that keeps the credentials. It walks through every value, writes the files above, and is safe to rerun: a stage whose output already exists is skipped, so a second run only fills gaps. Forgejo is optional; a skipped Forgejo section leaves no `forgejo` section in `config.json`, which disables the forge.
+Run `bin/agent-forge-setup` on the machine that keeps the credentials, Linux or macOS host alike (`install.sh` offers the wizard on macOS hosts too). It walks through every value, writes the files above, and is safe to rerun: a stage whose output already exists is skipped, so a second run only fills gaps. Forgejo is optional; a skipped Forgejo section leaves no `forgejo` section in `config.json`, which disables the forge.
 
 The wizard has nine stages:
 
