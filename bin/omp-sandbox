@@ -2711,10 +2711,14 @@ PERL
     home_real=${path_resolved:-$home_dir}
 
     # Secret paths come from the shared table: denied after the read allowlist
-    # so they win inside it, and refused as a cwd via the launch check.
+    # so they win inside it, and refused as a cwd via the launch check. The
+    # agent's own config dir is readable in this env-only mode (fj's keys.json
+    # symlink, git's credential helper and ssh known_hosts point into it) but
+    # the explicit write deny below keeps it read-only.
     sb_secrets=()
     while IFS='|' read -r _reason _path; do
-      [ "$_reason" = "holds secrets" ] && [ -n "$_path" ] && sb_secrets+=("$_path")
+      [ "$_reason" = "holds secrets" ] && [ -n "$_path" ] &&
+        [ "$_path" != "$agent_config" ] && sb_secrets+=("$_path")
     done < <(protected_roots_table)
 
     # The launch repo (git toplevel or cwd) is writable; ~/Projects and the
@@ -2762,6 +2766,27 @@ PERL
       [ -n "$p" ] && [ -e "$p" ] || continue
       sbpl_quote "$p"
       add_rule '(allow file-read-data (subpath %s))' "$sbpl_lit"
+    done
+    # go-git's BoundOS.baseInfo opens filepath.Dir(repoRoot), so opening a repo
+    # needs literal read access to each existing ancestor directory below home.
+    # Literal access also exposes entry names; that exposure is accepted, while
+    # the parent subtree itself stays unreadable.
+    sb_launch_parents_seen="|"
+    _sb_dir=$launch_path
+    while [ -n "$_sb_dir" ] && [ "$_sb_dir" != "/" ]; do
+      _sb_dir=$(dirname "$_sb_dir")
+      [ -n "$_sb_dir" ] && [ "$_sb_dir" != "/" ] || break
+      if [ "$_sb_dir" = "$home_dir" ] || [ "$_sb_dir" = "$home_real" ]; then
+        break
+      fi
+      path_under "$_sb_dir" "$home_real" || break
+      [ -d "$_sb_dir" ] || continue
+      sbpl_quote "$_sb_dir"
+      case "$sb_launch_parents_seen" in
+      *"|$sbpl_lit|"*) continue ;;
+      esac
+      sb_launch_parents_seen+="$sbpl_lit|"
+      add_rule '(allow file-read-data (literal %s))' "$sbpl_lit"
     done
     for p in "${sb_secrets[@]}"; do
       [ -n "$p" ] || continue
