@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# ompweb-sandbox: run ompweb's own omp build (ompweb-omp) under
+# bin/omp-sandbox, so sessions started from the ompweb UI get the same agent
+# identity, environment and filesystem sandbox as terminal omp.
+#
+# ompweb never runs ~/.local/bin/omp: it downloads the ompweb fork build
+# (ompweb-omp) and spawns that. OMP_WEB_OMP_BIN overrides the binary path;
+# .zshenv points it here when this wrapper is installed.
+#
+# Setting OMP_WEB_OMP_BIN also stops ompweb fetching its own runner
+# (ensureOmpRunner treats any override as the runner), so this wrapper resolves
+# the runner the way ompweb would: the "Update omp" pointer first, then the
+# fork release pinned by the running ompweb package (OMP_WEB_PACKAGE_DIR), and
+# runs that package's `fetch-omp` when the pinned runner is missing. Without
+# package metadata (not started by ompweb's CLI) it falls back to the newest
+# installed runner.
+
+set -u
+
+home=${HOME:?}
+self=$(readlink -f -- "$0" 2>/dev/null || realpath -- "$0" 2>/dev/null || printf '%s' "$0")
+sandbox="$(dirname "$self")/omp-sandbox"
+[ -x "$sandbox" ] || {
+  printf 'ompweb-sandbox: %s not found or not executable\n' "$sandbox" >&2
+  exit 127
+}
+
+# Match ompweb's getAgentDir(): PI_CODING_AGENT_DIR wins, else ~/.omp/agent
+# (PI_CONFIG_DIR renames ~/.omp).
+if [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+  agent_dir=$PI_CODING_AGENT_DIR
+else
+  agent_dir="$home/${PI_CONFIG_DIR:-.omp}/agent"
+fi
+runner_root="$agent_dir/omp-web/omp"
+
+json_field() {
+  local file=$1 key=$2 value
+  value=$(sed -n "s/^[[:space:]]*\"$key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$file" | head -n 1)
+  if [ -z "$value" ]; then
+    value=$(sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$file" | head -n 1)
+  fi
+  printf '%s\n' "$value"
+}
+
+version=""
+tag=""
+pkg_dir=${OMP_WEB_PACKAGE_DIR:-}
+if [ -n "$pkg_dir" ] && [ -r "$pkg_dir/package.json" ] && [ -r "$pkg_dir/omp-runner.json" ]; then
+  version=$(json_field "$pkg_dir/package.json" version)
+  tag=$(json_field "$pkg_dir/omp-runner.json" tag)
+fi
+
+# Mirrors omp-cli.ts resolveOmpBin(): "Update omp" pointer, then pinned tag.
+resolve_installed() {
+  local v=$1 t=$2 version_dir pointer path
+  [ -n "$v" ] || return 1
+  version_dir="$runner_root/$v"
+  if [ -r "$version_dir/current.json" ]; then
+    pointer=$(sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$version_dir/current.json" | head -n 1)
+    case "$pointer" in
+    "$version_dir"/*/ompweb-omp)
+      [ -x "$pointer" ] && {
+        printf '%s\n' "$pointer"
+        return 0
+      }
+      ;;
+    esac
+  fi
+  [ -n "$t" ] || return 1
+  path="$version_dir/$t/ompweb-omp"
+  [ -x "$path" ] || return 1
+  printf '%s\n' "$path"
+}
+
+fetch_pinned() {
+  local node_bin
+  if [ -n "$pkg_dir" ] && [ -r "$pkg_dir/bin/omp-web.js" ]; then
+    node_bin=${OMP_WEB_NODE_BIN:-node}
+    command -v "$node_bin" >/dev/null 2>&1 || node_bin=node
+    env -u OMP_WEB_OMP_BIN "$node_bin" "$pkg_dir/bin/omp-web.js" fetch-omp >&2
+  else
+    env -u OMP_WEB_OMP_BIN npx -y @kahme247/ompweb fetch-omp >&2
+  fi
+}
+
+newest_installed() {
+  local file newest=""
+  for file in "$runner_root"/*/*/ompweb-omp; do
+    [ -x "$file" ] || continue
+    if [ -z "$newest" ] || [ "$file" -nt "$newest" ]; then
+      newest=$file
+    fi
+  done
+  [ -n "$newest" ] || return 1
+  printf '%s\n' "$newest"
+}
+
+runner=""
+if [ -n "$version" ] && [ -n "$tag" ]; then
+  runner=$(resolve_installed "$version" "$tag" || true)
+  if [ -z "$runner" ]; then
+    fetch_pinned || true
+    runner=$(resolve_installed "$version" "$tag" || true)
+  fi
+  if [ -z "$runner" ]; then
+    printf 'ompweb-sandbox: ompweb-omp %s for ompweb %s is missing and fetch-omp failed\n' "$tag" "$version" >&2
+    exit 127
+  fi
+else
+  runner=$(newest_installed || true)
+  if [ -z "$runner" ]; then
+    printf "ompweb-sandbox: no ompweb-omp runner under %s; set OMP_WEB_PACKAGE_DIR or run 'npx -y @kahme247/ompweb fetch-omp'\n" "$runner_root" >&2
+    exit 127
+  fi
+fi
+
+# omp-sandbox treats OMP_SANDBOX_EXEC as the whole command and wraps each
+# argument in `bash -c`, so quote the runner and every argument for that shell.
+cmd="unset OMP_SANDBOX_EXEC OMP_SANDBOX_PRINT; exec"
+printf -v quoted '%q' "$runner"
+cmd="$cmd $quoted"
+for arg in "$@"; do
+  printf -v quoted '%q' "$arg"
+  cmd="$cmd $quoted"
+done
+
+OMP_SANDBOX_EXEC=$cmd exec "$sandbox"

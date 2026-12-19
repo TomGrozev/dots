@@ -1460,6 +1460,7 @@ if [ "$DOTS_MODE" != "agent-pod" ]; then
     rm -f "$LOCAL_BIN/omp"
   fi
   link_entry "$DOTFILES_DIR/bin/omp-sandbox" "$LOCAL_BIN/omp" "~/.local/bin/omp"
+  link_entry "$DOTFILES_DIR/bin/ompweb-sandbox" "$LOCAL_BIN/ompweb-sandbox" "~/.local/bin/ompweb-sandbox"
   if [ "$DOTS_MODE" = "macos" ]; then
     omp_path=$(command -v omp 2>/dev/null || true)
     if [ -n "$omp_path" ] &&

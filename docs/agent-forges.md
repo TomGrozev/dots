@@ -82,6 +82,8 @@ The commit email is `<id>+<user>@users.noreply.github.com`, which links the comm
 
 The goal is credential isolation, not a full jail: no mode holds a key that could sign as the human. Missing or invalid config falls back to `omp-agent` with signing off, never the human identity.
 
+`bin/ompweb-sandbox` (linked beside it as `~/.local/bin/ompweb-sandbox` and exported as `OMP_WEB_OMP_BIN` by `.zshenv`) routes ompweb's sessions through the same wrapper. ompweb does not run `omp` on PATH: it spawns its own fork build (`ompweb-omp`) and skips its own runner fetch when `OMP_WEB_OMP_BIN` is set, so the wrapper resolves that runner from the `Update omp` pointer or the pinned release and runs it through `omp-sandbox`.
+
 In a devcontainer the interactive shell outside omp keeps the human identity. `coder ssh -A -G <workspace>` forwards the human's SSH agent and GPG for signing there; omp started through `omp-sandbox` still uses only the agent identity and does not see that forwarded agent.
 
 ## Setup

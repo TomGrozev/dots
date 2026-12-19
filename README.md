@@ -10,7 +10,7 @@ My personal dotfiles, mainly used to set up dev pods and AI-assisted coding.
 
 ### AI Agent Tooling
 - **OMP (Orchestrator)**: High-level agent management, roles, skills, and rules (`.omp/`).
-- **Agent Identity Sandbox**: `bin/omp-sandbox` runs omp as the agent identity on Linux hosts (bubblewrap sandbox), macOS hosts (Seatbelt profile via `sandbox-exec`), in Coder devcontainers (Landlock via `setpriv`, since the workspace blocks user namespaces) and in agent pods (unattended Kelos pods). Coder workspaces get the same `~/.config/omp-agent` directory from Coder user secrets; interactive shells keep the human identity. See [Agent forges](docs/agent-forges.md).
+- **Agent Identity Sandbox**: `bin/omp-sandbox` runs omp as the agent identity on Linux hosts (bubblewrap sandbox), macOS hosts (Seatbelt profile via `sandbox-exec`), in Coder devcontainers (Landlock via `setpriv`, since the workspace blocks user namespaces) and in agent pods (unattended Kelos pods). Coder workspaces get the same `~/.config/omp-agent` directory from Coder user secrets; interactive shells keep the human identity. `bin/ompweb-sandbox`, exported as `OMP_WEB_OMP_BIN` by `.zshenv`, routes ompweb's sessions through the same sandbox. See [Agent forges](docs/agent-forges.md).
 - **Codebase Memory**: Knowledge graph MCP for structural codebase analysis, installed by mise.
 - **Companion Tools**: r3 (review tool), installed by mise.
 
