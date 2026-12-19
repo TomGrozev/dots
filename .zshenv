@@ -24,3 +24,9 @@ else
 fi
 unset key
 unset -f _lookup_key
+
+# ompweb spawns its own omp fork build; run it through the sandbox wrapper
+# (needs PATH above for node/npx when the wrapper fetches a missing runner).
+if [ -x "$HOME/.local/bin/ompweb-sandbox" ]; then
+  export OMP_WEB_OMP_BIN="$HOME/.local/bin/ompweb-sandbox"
+fi

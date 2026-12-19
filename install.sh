@@ -1268,6 +1268,7 @@ if { [ "$UNAME_OS" = "linux" ] || [ "$UNAME_OS" = "darwin" ]; } && [ "$AGENT_POD
     rm -f "$LOCAL_BIN/omp"
   fi
   link_entry "$DOTFILES_DIR/bin/omp-sandbox" "$LOCAL_BIN/omp" "~/.local/bin/omp"
+  link_entry "$DOTFILES_DIR/bin/ompweb-sandbox" "$LOCAL_BIN/ompweb-sandbox" "~/.local/bin/ompweb-sandbox"
   if [ "$UNAME_OS" = "darwin" ]; then
     omp_path=$(command -v omp 2>/dev/null || true)
     if [ -n "$omp_path" ] &&
@@ -1279,6 +1280,10 @@ else
   if [ -L "$LOCAL_BIN/omp" ] && [ "$(readlink -f "$LOCAL_BIN/omp" 2>/dev/null)" = "$DOTFILES_DIR/bin/omp-sandbox" ]; then
     rm -f "$LOCAL_BIN/omp"
     echo "  Removed ~/.local/bin/omp (sandbox wrapper is not used here)"
+  fi
+  if [ -L "$LOCAL_BIN/ompweb-sandbox" ] && [ "$(readlink -f "$LOCAL_BIN/ompweb-sandbox" 2>/dev/null)" = "$DOTFILES_DIR/bin/ompweb-sandbox" ]; then
+    rm -f "$LOCAL_BIN/ompweb-sandbox"
+    echo "  Removed ~/.local/bin/ompweb-sandbox (sandbox wrapper is not used here)"
   fi
 fi
 
