@@ -29,3 +29,7 @@ the user is an escalation. A subagent's `write agent://all` fails, since only Ma
 - **No tool bypass.** A block naming a replacement tool ("Use the `glob` tool instead") is a
   redirect: use it. A denial naming no alternative stops the action: report the error word for
   word with up to three options, because a workaround hides the refusal.
+- **Worktrees live in `~/.omp/wt/<repo>/<branch>`.** Create them with
+  `git worktree add ~/.omp/wt/<repo>/<branch-with-slashes-as-dashes>`, never beside or inside a
+  project checkout: a sibling folder in `~/Projects` reads as a second project. The sandbox
+  keeps `~/.omp/wt` writable, and `omp worktree clear` leaves these in place.

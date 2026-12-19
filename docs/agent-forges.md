@@ -59,7 +59,7 @@ Use `coder secret update omp-agent-<name>` with the same input after rotating a 
 {"human":{"name":"<your name>","email":"<your id>+<your user>@users.noreply.github.com"},
  "github":{"owner":"<your user>","user":"<agent-user>","id":<id>,
            "email":"<id>+<agent-user>@users.noreply.github.com","signingKey":"<16 hex characters>"},
- "forgejo":{"host":"<forgejo host>","sshHost":"ssh.<forgejo host>","user":"<agent-user>","email":"<agent email>"}}
+ "forgejo":{"host":"<forgejo host>","user":"<agent-user>","email":"<agent email>"}}
 ```
 
 A missing `github` or `forgejo` section disables that forge. No path or name is hardcoded in tools; everything comes from this file.
@@ -69,7 +69,7 @@ Tools that read it:
 - `bin/omp-sandbox`: sets the commit identity for omp on hosts and devcontainers.
 - `bin/repo-protect`: applies branch protection.
 
-Forge detection: a remote URL whose host is `github.com` is GitHub; a host equal to `forgejo.host` or `forgejo.sshHost` is Forgejo; anything else is an error.
+Forge detection: a remote URL whose host is `github.com` is GitHub; a host equal to `forgejo.host` is Forgejo (ssh runs on that same host); anything else is an error.
 
 The commit email is `<id>+<user>@users.noreply.github.com`, which links the commits to the account. The wrapper copies or imports the keyring into a private temp dir so gpg can write there, and configures git to sign with the fingerprint of the key in that keyring.
 
@@ -94,8 +94,8 @@ The wizard has nine stages:
 2. GitHub machine account. Opens the signup page, asks for the account login, then walks through adding it as a collaborator on your repos.
 3. GitHub token. A classic PAT with the `repo` scope, checked with `gh api user` using that token, then written to `github/token` at mode 600. The account id from the API gives the commit email.
 4. GitHub signing key. An unprotected Ed25519 key in `github/gnupg`, with its public half pasted into the machine account's GPG keys page. `signingKey` records the last 16 characters of its fingerprint.
-5. Forgejo instance and agent account. Host, SSH host, agent user and email. Answer no to leave Forgejo disabled.
-6. Forgejo SSH key. An Ed25519 key in `forgejo/`, and the server's host key scanned into `known_hosts` after you confirm its fingerprint.
+5. Forgejo instance and agent account. Host, agent user and email. Answer no to leave Forgejo disabled.
+6. Forgejo SSH key. An Ed25519 key in `forgejo/`, and `forgejo.host`'s host key scanned into `known_hosts` after you confirm its fingerprint.
 7. Forgejo signing key. An unprotected Ed25519 key in `forgejo/gnupg`.
 8. Forgejo registration. The wizard asks for the agent's password (hidden, never written), adds the SSH key and the GPG key through the API, creates an `fj` token and writes `forgejo/fj/forgejo-cli/keys.json`.
 9. Summary and checks. Shows the file layout and `config.json`, then offers read-only checks: `gh api user` as the agent, `ssh -T` to Forgejo with the agent key, and `fj whoami`.

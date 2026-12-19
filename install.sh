@@ -193,7 +193,7 @@ bake_agent_pod_git() {
   local token_file="$creds_dir/github/token"
   local wiring_dir="$HOME/.config/agent-git"
   local gnupg_home="${GNUPGHOME:-$HOME/.gnupg}"
-  local name email github_fpr forgejo_fpr fj_host fj_ssh_host fj_user fj_email
+  local name email github_fpr forgejo_fpr fj_host fj_user fj_email
   local human_name human_email fj_data ssh_config
 
   if ! command -v node >/dev/null 2>&1; then
@@ -264,7 +264,6 @@ bake_agent_pod_git() {
   # file matched per remote URL, the ssh config, the pre-push guard and the
   # co-author trailer.
   fj_host=$(pod_json_value "$config_file" forgejo.host)
-  fj_ssh_host=$(pod_json_value "$config_file" forgejo.sshHost)
   fj_user=$(pod_json_value "$config_file" forgejo.user)
   fj_email=$(pod_json_value "$config_file" forgejo.email)
   human_name=$(pod_json_value "$config_file" human.name)
@@ -284,7 +283,6 @@ bake_agent_pod_git() {
   fi
   if [ -n "$fj_host" ] && [ -n "$fj_user" ]; then
     wiring_args+=(--forgejo-host "$fj_host" --forgejo-user "$fj_user")
-    [ -n "$fj_ssh_host" ] && wiring_args+=(--forgejo-ssh-host "$fj_ssh_host")
     [ -n "$fj_email" ] && wiring_args+=(--forgejo-email "$fj_email")
     forgejo_fpr=$(pod_import_key "$creds_dir/forgejo/signing-key.asc") || forgejo_fpr=""
     if [ -n "$forgejo_fpr" ]; then

@@ -15,9 +15,9 @@
 # is the merge.
 #
 # The forge is picked from the target's host: github.com is GitHub, the
-# configured Forgejo host or ssh host is Forgejo. Both hosts and the agent's
-# accounts come from the agent config at $OMP_AGENT_CONFIG_DIR/config.json,
-# default ~/.config/omp-agent.
+# configured Forgejo host is Forgejo. Both hosts and the agent's accounts come
+# from the agent config at $OMP_AGENT_CONFIG_DIR/config.json, default
+# ~/.config/omp-agent.
 #
 # Re-running is harmless: every request sets the same values.
 
@@ -79,7 +79,7 @@ Configure the repository for reviewed, squash-only pull request merges, and
 protect the default branch, main, master, develop, release/** and all tags from
 writes by anyone except the repository admin. The target defaults to the origin
 remote of the current directory; a bare owner/repo is taken to mean github.com.
-Any other host must be the configured Forgejo host or ssh host.
+Any other host must be the configured Forgejo host.
 
   --dry-run   print the requests instead of sending them. Reads the target's
               public state without credentials to shape the output, so
@@ -96,23 +96,22 @@ die() {
   exit 1
 }
 
-# The GitHub agent account name and the Forgejo host, its ssh host and the
-# agent's account name come from the agent config; a missing section leaves
-# them empty, which makes that forge unsupported rather than guessing.
+# The GitHub agent account name and the Forgejo host and agent's account name
+# come from the agent config; a missing section leaves them empty, which makes
+# that forge unsupported rather than guessing.
 config_dir=${OMP_AGENT_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omp-agent}
 config=$config_dir/config.json
 GITHUB_AGENT=
 FORGEJO_HOST=
-FORGEJO_SSH_HOST=
 FORGEJO_AGENT=
 FORGEJO_API=
 if [ -r "$config" ]; then
   command -v jq >/dev/null 2>&1 || die "jq is required but was not found on PATH"
   agent_fields=$(jq -r '(.github // {}) as $g | (.forgejo // {}) as $f |
     [($g.user // ""),
-     ($f.host // ""), ($f.sshHost // ""), ($f.user // "")] | @tsv' "$config" 2>/dev/null) ||
+     ($f.host // ""), ($f.user // "")] | @tsv' "$config" 2>/dev/null) ||
     die "cannot parse $config as JSON"
-  IFS=$'\t' read -r GITHUB_AGENT FORGEJO_HOST FORGEJO_SSH_HOST FORGEJO_AGENT <<<"$agent_fields"
+  IFS=$'\t' read -r GITHUB_AGENT FORGEJO_HOST FORGEJO_AGENT <<<"$agent_fields"
   if [ -n "$FORGEJO_HOST" ]; then
     FORGEJO_API="https://$FORGEJO_HOST/api/v1"
   fi
@@ -651,12 +650,11 @@ printf 'repo-protect: %s on %s%s\n' "$SLUG" "$HOST" "$suffix"
 
 if [ "$HOST" = github.com ]; then
   if [ "$DRY_RUN" = 1 ]; then dry_run_github; else protect_github; fi
-elif [ -n "$FORGEJO_HOST" ] &&
-  { [ "$HOST" = "$FORGEJO_HOST" ] || [ "$HOST" = "${FORGEJO_SSH_HOST:-$FORGEJO_HOST}" ]; }; then
+elif [ -n "$FORGEJO_HOST" ] && [ "$HOST" = "$FORGEJO_HOST" ]; then
   [ -n "$FORGEJO_AGENT" ] || die "$config has no forgejo.user"
   if [ "$DRY_RUN" = 1 ]; then dry_run_forgejo; else protect_forgejo; fi
 elif [ -n "$FORGEJO_HOST" ]; then
-  die "unsupported host '$HOST'; expected github.com, $FORGEJO_HOST or ${FORGEJO_SSH_HOST:-$FORGEJO_HOST}"
+  die "unsupported host '$HOST'; expected github.com or $FORGEJO_HOST"
 else
   die "unsupported host '$HOST'; expected github.com (no forgejo section in $config)"
 fi

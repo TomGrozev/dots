@@ -235,7 +235,7 @@ fi
 ANS_HUMAN_NAME=""; ANS_HUMAN_EMAIL=""
 ANS_GITHUB_OWNER=""; ANS_GITHUB_USER=""; ANS_GITHUB_ID=""
 ANS_GITHUB_EMAIL=""; ANS_GITHUB_SIGNING_KEY=""; ANS_GITHUB_TOKEN=""
-ANS_FORGEJO_HOST=""; ANS_FORGEJO_SSH_HOST=""; ANS_FORGEJO_USER=""
+ANS_FORGEJO_HOST=""; ANS_FORGEJO_USER=""
 ANS_FORGEJO_EMAIL=""; ANS_FORGEJO_PASSWORD=""
 
 # cfg PATH: one value from config.json, empty when the file or path is missing.
@@ -395,7 +395,6 @@ prefill ANS_GITHUB_ID github.id
 prefill ANS_GITHUB_EMAIL github.email
 prefill ANS_GITHUB_SIGNING_KEY github.signingKey
 prefill ANS_FORGEJO_HOST forgejo.host
-prefill ANS_FORGEJO_SSH_HOST forgejo.sshHost
 prefill ANS_FORGEJO_USER forgejo.user
 prefill ANS_FORGEJO_EMAIL forgejo.email
 
@@ -593,7 +592,7 @@ elif [[ -z $ANS_FORGEJO_HOST ]] && ! confirm "Set up a Forgejo agent as well?"; 
   if [[ -f $config ]] && jq -e 'has("forgejo")' "$config" >/dev/null 2>&1; then
     drop_config forgejo
   fi
-  ANS_FORGEJO_HOST=""; ANS_FORGEJO_SSH_HOST=""; ANS_FORGEJO_USER=""; ANS_FORGEJO_EMAIL=""
+  ANS_FORGEJO_HOST=""; ANS_FORGEJO_USER=""; ANS_FORGEJO_EMAIL=""
 else
   if [[ -z $ANS_FORGEJO_HOST ]]; then
     ask_var ANS_FORGEJO_HOST "Forgejo host (no scheme, for example git.theg.house):"
@@ -603,12 +602,6 @@ else
     fi
     remember ANS_FORGEJO_HOST "$ANS_FORGEJO_HOST"
     save_config forgejo.host "$ANS_FORGEJO_HOST"
-  fi
-  if [[ -z $ANS_FORGEJO_SSH_HOST ]]; then
-    ask_var ANS_FORGEJO_SSH_HOST \
-      "SSH host (Forgejo shows ssh.<host> in the clone URL):" "ssh.$ANS_FORGEJO_HOST"
-    remember ANS_FORGEJO_SSH_HOST "$ANS_FORGEJO_SSH_HOST"
-    save_config forgejo.sshHost "$ANS_FORGEJO_SSH_HOST"
   fi
   if [[ -z $ANS_FORGEJO_USER ]]; then
     ask_var ANS_FORGEJO_USER "Agent account name on Forgejo (for example theg-house-agent):"
@@ -653,23 +646,23 @@ else
     already "pinned host key in known_hosts"
   elif ! command -v ssh-keyscan >/dev/null 2>&1; then
     warn "ssh-keyscan is not installed, so the host key cannot be pinned"
-    todo "pinned host key for $ANS_FORGEJO_SSH_HOST in $forgejo_dir/known_hosts"
+    todo "pinned host key for $ANS_FORGEJO_HOST in $forgejo_dir/known_hosts"
   else
-    say "Pinning $ANS_FORGEJO_SSH_HOST's host key stops any other host answering later."
-    host_key=$(ssh-keyscan -T 10 -t ed25519 "$ANS_FORGEJO_SSH_HOST" 2>/dev/null || true)
+    say "Pinning $ANS_FORGEJO_HOST's host key stops any other host answering later."
+    host_key=$(ssh-keyscan -T 10 -t ed25519 "$ANS_FORGEJO_HOST" 2>/dev/null || true)
     if [[ -z $host_key ]]; then
-      warn "could not read a host key from $ANS_FORGEJO_SSH_HOST"
-      todo "pinned host key for $ANS_FORGEJO_SSH_HOST in $forgejo_dir/known_hosts"
+      warn "could not read a host key from $ANS_FORGEJO_HOST"
+      todo "pinned host key for $ANS_FORGEJO_HOST in $forgejo_dir/known_hosts"
     else
       fingerprint=$(printf '%s\n' "$host_key" | ssh-keygen -lf - 2>/dev/null | awk '{ print $2 }')
       printf '  fingerprint: %s\n' "$fingerprint"
       step "Compare it with the server's own: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
-      if confirm "Is $fingerprint the fingerprint of $ANS_FORGEJO_SSH_HOST?"; then
+      if confirm "Is $fingerprint the fingerprint of $ANS_FORGEJO_HOST?"; then
         printf '%s\n' "$host_key" | write_private "$forgejo_dir/known_hosts"
         printf '  %s✓%s wrote %s\n' "$GREEN" "$RESET" "$forgejo_dir/known_hosts"
       else
         warn "not written; rerun when you can compare the fingerprint"
-        todo "pinned host key for $ANS_FORGEJO_SSH_HOST in $forgejo_dir/known_hosts"
+        todo "pinned host key for $ANS_FORGEJO_HOST in $forgejo_dir/known_hosts"
       fi
     fi
   fi
@@ -826,11 +819,11 @@ if confirm "Run the read-only checks now?"; then
   if [[ -n $ANS_FORGEJO_HOST && -s $forgejo_dir/ssh-key && -s $forgejo_dir/known_hosts ]]; then
     reply=$(ssh -i "$forgejo_dir/ssh-key" -o IdentitiesOnly=yes \
       -o UserKnownHostsFile="$forgejo_dir/known_hosts" -o StrictHostKeyChecking=yes \
-      -o BatchMode=yes -T "git@$ANS_FORGEJO_SSH_HOST" 2>&1 || true)
+      -o BatchMode=yes -T "git@$ANS_FORGEJO_HOST" 2>&1 || true)
     if [[ $reply == *authenticated* ]]; then
       printf '  %s✓%s ssh: %s\n' "$GREEN" "$RESET" "$reply"
     else
-      warn "ssh to $ANS_FORGEJO_SSH_HOST: $reply"
+      warn "ssh to $ANS_FORGEJO_HOST: $reply"
     fi
   fi
   if [[ -n $ANS_FORGEJO_HOST && -s $keys_json ]]; then

@@ -95,6 +95,17 @@
 # OMP_SANDBOX_PRINT=1 prints the generated bwrap argv, SBPL profile or
 # devcontainer setpriv argv and exits.
 #
+# Sandbox contract env vars exported into omp's environment: OMP_SANDBOX names
+# the mode (bwrap, landlock or seatbelt; unset when a devcontainer runs with
+# OMP_SANDBOX_NO_LANDLOCK=1), OMP_SANDBOX_WRITABLE is the colon-separated list
+# of person-relevant writable roots (launch repo, OMP_SANDBOX_RW entries, git
+# dir outside the launch repo, ~/dots with OMP_SANDBOX_DOTS_RW=1, ~/.omp/wt),
+# and OMP_SANDBOX_RESTART_FILE is a per-launch request file under
+# ~/.omp/cache/omp-sandbox that omp's /sandbox-restart command writes. After
+# omp exits, a non-empty request file makes the wrapper validate the session
+# path, prompt on /dev/tty for new session directories to make writable, run
+# the post-session review, and re-exec itself with --resume.
+#
 # `coder ssh -A -G <workspace>` forwards the human's SSH and GPG for signing in
 # a devcontainer; omp started through this wrapper still uses the agent's own
 # identity.
@@ -129,6 +140,19 @@ if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
   OMP_SANDBOX_REEXEC=1 exec "$reexec_bash" "$0" "$@"
 fi
 unset OMP_SANDBOX_REEXEC
+
+# Snapshot the caller's environment so a restart re-exec starts from the
+# original credentials, PATH, TMPDIR and OMP_SANDBOX_* values rather than the
+# agent-only environment this wrapper exports for the sandboxed run.
+orig_env_names=()
+while IFS= read -r _env_name; do
+  orig_env_names+=("$_env_name")
+done < <(compgen -e)
+declare -A orig_env_values=()
+for _env_name in "${orig_env_names[@]}"; do
+  orig_env_values[$_env_name]=${!_env_name}
+done
+unset _env_name
 
 # On-demand embedding runtime: omp installs fastembed, whose onnxruntime-node
 # postinstall downloads a CUDA build from GitHub unless told to skip. That
@@ -437,6 +461,34 @@ path_under() {
   [ -n "$root" ] || return 1
   case "$p" in "$root" | "$root/"*) return 0 ;; esac
   return 1
+}
+
+# OMP_SANDBOX_WRITABLE is built from the same lists each mode binds or permits
+# writable, so the extension and the sandbox cannot disagree on the roots.
+sandbox_writable_paths=()
+sandbox_writable_seen=":"
+add_sandbox_writable_path() {
+  local p=$1
+  [ -n "$p" ] || return 0
+  case "$sandbox_writable_seen" in *":$p:"*) return 0 ;; esac
+  sandbox_writable_seen+="$p:"
+  sandbox_writable_paths+=("$p")
+}
+sandbox_writable_value_for() {
+  local launch_ok=$1 p
+  local IFS=$':'
+  sandbox_writable_paths=()
+  sandbox_writable_seen=":"
+  [ "$launch_ok" = 1 ] && add_sandbox_writable_path "$launch_path"
+  for p in "${sandbox_rw_paths[@]}"; do
+    add_sandbox_writable_path "$p"
+  done
+  for p in "${git_extra_rw_paths[@]}"; do
+    add_sandbox_writable_path "$p"
+  done
+  [ "$dots_rw" = 1 ] && add_sandbox_writable_path "$dots_dir"
+  add_sandbox_writable_path "$home_dir/.omp/wt"
+  printf '%s' "${sandbox_writable_paths[*]}"
 }
 
 hash_stream() {
@@ -1138,7 +1190,6 @@ gh_owner=""
 gh_user=""
 gh_email=""
 fj_host=""
-fj_ssh_host=""
 fj_user=""
 fj_email=""
 agent_fields=()
@@ -1146,16 +1197,15 @@ if [ -r "$agent_config/config.json" ] && command -v jq >/dev/null 2>&1; then
   mapfile -t agent_fields < <(jq -r '
     (.github // {}) as $g | (.forgejo // {}) as $f
     | ($g.owner // ""), ($g.user // ""), ($g.email // ""),
-      ($f.host // ""), ($f.sshHost // ""), ($f.user // ""), ($f.email // "")
+      ($f.host // ""), ($f.user // ""), ($f.email // "")
   ' "$agent_config/config.json" 2>/dev/null) || agent_fields=()
 fi
 gh_owner=${agent_fields[0]:-}
 gh_user=${agent_fields[1]:-}
 gh_email=${agent_fields[2]:-}
 fj_host=${agent_fields[3]:-}
-fj_ssh_host=${agent_fields[4]:-}
-fj_user=${agent_fields[5]:-}
-fj_email=${agent_fields[6]:-}
+fj_user=${agent_fields[4]:-}
+fj_email=${agent_fields[5]:-}
 
 # GitHub's agent account: the identity, plus its own keyring when one is
 # configured. The account name and email are the commit attribution (the
@@ -1177,7 +1227,20 @@ resolve_agent_identity() {
 }
 
 cleanup_paths=()
+cleanup_done=0
 gpg_home=""
+
+# Per-launch restart request file. The session's /sandbox-restart command
+# writes a session path here; the host wrapper reads it after omp exits. It
+# sits under ~/.omp/cache, which every mode permits writable, and cleanup
+# removes it at exit.
+restart_dir=$home_dir/.omp/cache/omp-sandbox
+mkdir -p "$restart_dir" 2>/dev/null || true
+restart_file=$restart_dir/restart-$$-$RANDOM$RANDOM
+while [ -e "$restart_file" ]; do
+  restart_file=$restart_dir/restart-$$-$RANDOM$RANDOM$RANDOM
+done
+cleanup_paths+=("$restart_file")
 
 # Run the sandbox in its own session/process group and kill that group before
 # reviewing git metadata, so ordinary detached children cannot change it
@@ -1211,6 +1274,8 @@ terminate_sandbox() {
 }
 
 cleanup() {
+  [ "$cleanup_done" = 1 ] && return 0
+  cleanup_done=1
   terminate_sandbox
   if [ "$git_tamper_check" = 1 ]; then
     git_tamper_check=0
@@ -1225,7 +1290,193 @@ cleanup() {
     rm -rf -- "$path"
   done
 }
-trap cleanup EXIT
+
+# A restart session path is accepted only as a regular file whose real path is
+# under omp's sessions dir; the request file is writable by the agent and is
+# not trusted for anything else.
+restart_session_is_valid() {
+  local input=$1 resolved sessions_real
+  [ -n "$input" ] || return 1
+  resolved=$(real_path "$input" 2>/dev/null) || return 1
+  [ -f "$resolved" ] || return 1
+  sessions_real=$(real_path "$omp_agent_dir/sessions" 2>/dev/null) || return 1
+  [ -n "$sessions_real" ] || return 1
+  [ "$resolved" != "$sessions_real" ] || return 1
+  path_under "$resolved" "$sessions_real" || return 1
+  restart_session_real=$resolved
+  return 0
+}
+
+restart_path_is_writable() {
+  local p=$1 root
+  local -a roots=()
+  local IFS=$':'
+  read -r -a roots <<<"${sandbox_writable_value:-}"
+  for root in "${roots[@]}"; do
+    [ -n "$root" ] || continue
+    path_under "$p" "$root" && return 0
+  done
+  return 1
+}
+
+# Roots the wrapper keeps read-only for safety. A requested path is refused
+# outright when it is one of these, lies inside one, or is an ancestor of one.
+# ~/Projects and ~/go are read-only by default but stay promptable.
+restart_path_is_refused() {
+  local p=$1 home_real ro ro_real r
+  local -a ro_roots=()
+  home_real=$(real_path "$home_dir" 2>/dev/null) || home_real=$home_dir
+  if [ "$p" = "/" ] || path_under "$home_real" "$p" || path_under "$home_dir" "$p"; then
+    return 0
+  fi
+  ro_roots=(
+    /usr /etc /opt /bin /sbin /lib /lib64 /var /run /proc /sys /dev
+    /private /System /Library
+    "$home_dir/.ssh" "$home_dir/.gnupg" "${human_gpg:-}"
+    "$home_dir/.config" "$home_dir/.local" "$home_dir/.cache"
+    "$home_dir/.omp" "$home_dir/.bun" "$home_dir/.cargo" "$home_dir/.asdf"
+    "$home_dir/.oh-my-zsh" "$home_dir/.agents" "$home_dir/.diagram-design"
+    "$agent_config" "$home_dir/.cc-safety-net"
+    "$home_dir/.config/gh" "$home_dir/.config/git-bot-identity"
+    "$home_dir/.local/state/mise" "$git_snap_base"
+    "$home_dir/.local/share/keyrings" "$home_dir/.local/share/forgejo-cli"
+    "$dots_dir/.config/gh"
+  )
+  [ "$dots_rw" = 1 ] || ro_roots+=("$dots_dir")
+  for ro in "${ro_roots[@]}"; do
+    [ -n "$ro" ] || continue
+    ro_real=$(real_path "$ro" 2>/dev/null) || ro_real=""
+    for r in "$ro" "$ro_real"; do
+      [ -n "$r" ] || continue
+      if path_under "$p" "$r" || path_under "$r" "$p"; then
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+# Validate requested directories and ask the human on /dev/tty, one [y/N] per
+# path, default no. Without a usable tty every request is denied. Sets
+# restart_approved_paths to the resolved paths that became writable and
+# restart_refused_paths to the rest.
+approve_restart_paths() {
+  local p rp answer tty_state=0
+  local -A seen=()
+  restart_approved_paths=()
+  restart_refused_paths=()
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    rp=$(real_path "$p" 2>/dev/null) || rp=""
+    if [ -z "$rp" ]; then
+      restart_refused_paths+=("$p")
+      continue
+    fi
+    [ -n "${seen[$rp]+x}" ] && continue
+    seen[$rp]=1
+    if restart_path_is_writable "$rp"; then
+      continue
+    fi
+    if restart_path_is_refused "$rp"; then
+      restart_refused_paths+=("$rp")
+      continue
+    fi
+    if [ "$tty_state" = 0 ]; then
+      if { exec 3<>/dev/tty; } 2>/dev/null; then
+        tty_state=1
+      else
+        tty_state=-1
+        warn "no usable tty; refusing every restart directory request"
+      fi
+    fi
+    if [ "$tty_state" != 1 ]; then
+      restart_refused_paths+=("$rp")
+      continue
+    fi
+    printf 'omp-sandbox: allow the resumed session to write %s? [y/N] ' "$rp" >&3
+    answer=""
+    IFS= read -r answer <&3 || answer=""
+    case "$answer" in
+    y | Y | yes | YES | Yes) restart_approved_paths+=("$rp") ;;
+    *) restart_refused_paths+=("$rp") ;;
+    esac
+  done
+  if [ "$tty_state" = 1 ]; then
+    exec 3>&-
+  fi
+  return 0
+}
+
+restart_session_additional_dirs() {
+  local file=$1 header
+  [ -f "$file" ] || return 0
+  IFS= read -r header <"$file" || header=""
+  [ -n "$header" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  printf '%s\n' "$header" |
+    jq -r '(.additionalDirectories // [])[] | select(type == "string" and length > 0)' 2>/dev/null
+}
+
+# Run the post-session work once, then honour a restart request by re-execing
+# this script with --resume. Only OMP_SANDBOX_RW changes; the rest of the
+# caller's environment is restored from the pre-launch snapshot.
+finish() {
+  local rc=$?
+  local session_arg="" restart_session="" restart_ok=0
+  trap - EXIT INT TERM HUP
+  if [ -n "${restart_file:-}" ] && [ -s "$restart_file" ]; then
+    IFS= read -r session_arg <"$restart_file" || session_arg=""
+    session_arg=${session_arg%$'\r'}
+    if restart_session_is_valid "$session_arg"; then
+      restart_session=$restart_session_real
+      restart_ok=1
+    else
+      warn "ignoring restart request: $session_arg is not a session file under $omp_agent_dir/sessions"
+    fi
+  fi
+  cleanup
+  if [ "$restart_ok" = 1 ]; then
+    local -a extra=() approved=() refused=()
+    local new_rw=${OMP_SANDBOX_RW:-} p approved_str=none refused_str=none
+    mapfile -t extra < <(restart_session_additional_dirs "$restart_session")
+    approve_restart_paths "${extra[@]}"
+    approved=("${restart_approved_paths[@]}")
+    refused=("${restart_refused_paths[@]}")
+    for p in "${approved[@]}"; do
+      if [ -n "$new_rw" ]; then
+        new_rw="$new_rw:$p"
+      else
+        new_rw=$p
+      fi
+    done
+    if [ "${#approved[@]}" -gt 0 ]; then
+      approved_str=$(IFS=:; printf '%s' "${approved[*]}")
+    fi
+    if [ "${#refused[@]}" -gt 0 ]; then
+      refused_str=$(IFS=:; printf '%s' "${refused[*]}")
+    fi
+    printf 'omp-sandbox: resuming %s; writable: %s; refused: %s\n' \
+      "$restart_session" "$approved_str" "$refused_str" >&2
+    local -a reexec_env=(env -i)
+    local env_name saw_rw=0
+    for env_name in "${orig_env_names[@]}"; do
+      if [ "$env_name" = OMP_SANDBOX_RW ]; then
+        saw_rw=1
+        if [ -n "$new_rw" ]; then
+          reexec_env+=("OMP_SANDBOX_RW=$new_rw")
+          continue
+        fi
+      fi
+      reexec_env+=("$env_name=${orig_env_values[$env_name]}")
+    done
+    if [ "$saw_rw" = 0 ] && [ -n "$new_rw" ]; then
+      reexec_env+=("OMP_SANDBOX_RW=$new_rw")
+    fi
+    exec "${reexec_env[@]}" "$script_path" --resume "$restart_session"
+  fi
+  exit "$rc"
+}
+trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
@@ -1397,7 +1648,6 @@ wiring_args=(
 [ "$env_only" = 1 ] || wiring_args+=(--gpg-program /run/omp-sandbox-bin/gpg-omp-agent)
 if [ -n "$fj_user" ] && [ -n "$fj_host" ]; then
   wiring_args+=(--forgejo-host "$fj_host" --forgejo-user "$fj_user")
-  [ -n "$fj_ssh_host" ] && wiring_args+=(--forgejo-ssh-host "$fj_ssh_host")
   [ -n "$fj_email" ] && wiring_args+=(--forgejo-email "$fj_email")
   [ -n "$fj_key" ] && wiring_args+=(--forgejo-key "$fj_key")
   [ -n "$fj_ssh_key" ] && wiring_args+=(--forgejo-ssh-key "$visible_git/forgejo-ssh-key")
@@ -1578,6 +1828,8 @@ if [ "$env_only" = 1 ]; then
       done
     fi
 
+    sandbox_writable_value=$(sandbox_writable_value_for "$landlock_launch_rw")
+
     landlock_writable=()
     [ "$landlock_launch_rw" = 1 ] && landlock_writable+=("$launch_path")
     for _p in "${git_extra_rw_paths[@]}"; do
@@ -1642,6 +1894,14 @@ if [ "$env_only" = 1 ]; then
         warn "refusing to run omp without the Landlock sandbox; set OMP_SANDBOX_NO_LANDLOCK=1 to run omp unrestricted"
         exit 125
       fi
+    fi
+
+    if [ "$landlock_enabled" = 1 ]; then
+      export OMP_SANDBOX=landlock
+      export OMP_SANDBOX_WRITABLE="$sandbox_writable_value"
+      export OMP_SANDBOX_RESTART_FILE="$restart_file"
+    else
+      unset OMP_SANDBOX OMP_SANDBOX_WRITABLE OMP_SANDBOX_RESTART_FILE
     fi
 
     perl_bin=$(command -v perl 2>/dev/null) || perl_bin=""
@@ -1802,8 +2062,6 @@ PERL
       [ -n "$ANTHROPIC_OAUTH_TOKEN" ] && export ANTHROPIC_OAUTH_TOKEN
     fi
 
-    export OMP_SANDBOX=1
-
     # Same config overlay as the Linux sandbox: no in-process auto-update and
     # no shared MCP daemon.
     overlay=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-config.XXXXXX") || {
@@ -1944,6 +2202,11 @@ PERL
       fi
       case "$launch_path" in "$ro_root" | "$ro_root/"*) launch_rw=0 ;; esac
     done
+
+    sandbox_writable_value=$(sandbox_writable_value_for "$launch_rw")
+    export OMP_SANDBOX=seatbelt
+    export OMP_SANDBOX_WRITABLE="$sandbox_writable_value"
+    export OMP_SANDBOX_RESTART_FILE="$restart_file"
 
     sb_library_caches=(
       "$home_dir/Library/Caches/uv" "$home_dir/Library/Caches/pip"
@@ -2416,7 +2679,7 @@ bwrap_args+=(
   --unsetenv GH_CONFIG_DIR
   --setenv XDG_RUNTIME_DIR "$runtime_dir"
   --setenv PATH "$clean_path"
-  --setenv OMP_SANDBOX 1
+  --setenv OMP_SANDBOX bwrap
   --setenv UV_CACHE_DIR "$UV_CACHE_DIR"
   --setenv PIP_CACHE_DIR "$PIP_CACHE_DIR"
   --setenv BUN_INSTALL_CACHE_DIR "$BUN_INSTALL_CACHE_DIR"
@@ -2462,6 +2725,12 @@ for ro_root in "$dots_dir" "$home_dir/.omp" "$home_dir/.cache" \
   fi
   case "$launch_path" in "$ro_root" | "$ro_root/"*) launch_rw=0 ;; esac
 done
+
+sandbox_writable_value=$(sandbox_writable_value_for "$launch_rw")
+bwrap_args+=(
+  --setenv OMP_SANDBOX_WRITABLE "$sandbox_writable_value"
+  --setenv OMP_SANDBOX_RESTART_FILE "$restart_file"
+)
 
 bwrap_args+=(--ro-bind "$overlay" /run/omp-sandbox-config.yml)
 bwrap_args+=(--ro-bind "$shim_dir" /run/omp-sandbox-bin)
