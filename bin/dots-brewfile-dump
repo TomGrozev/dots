@@ -4,7 +4,10 @@
 #
 # `bundle dump` records only explicitly installed (top-level) packages, so
 # dependency-only formulae stay out of the committed list. The --no-* flags
-# keep the file to the formulae and casks that install.sh bundles.
+# keep the file to the formulae and casks that install.sh bundles. The dump is
+# then reduced to the plain tap/brew/cask lines dots-brew accepts; any other
+# line (options, args, nested blocks) is dropped rather than left for the admin
+# install to evaluate.
 #
 # Runs on macOS's bash 3.2.
 
@@ -34,5 +37,30 @@ if [ -z "$brew" ]; then
   exit 1
 fi
 
+tmp=$(mktemp "${TMPDIR:-/tmp}/dots-brewfile.XXXXXX") || exit 1
+trap 'rm -f "$tmp"' EXIT
+
 export HOMEBREW_NO_AUTO_UPDATE=1
-exec "$brew" bundle dump --force --no-describe --no-tap --no-mas --no-vscode --no-go --no-cargo --no-uv --no-flatpak --no-winget --no-krew --no-npm --file="$dest"
+"$brew" bundle dump --force --no-describe --no-tap --no-mas --no-vscode --no-go --no-cargo --no-uv --no-flatpak --no-winget --no-krew --no-npm --file="$tmp"
+
+# Keep only plain lines: comments and blank lines pass through, tap/brew/cask
+# lines lose any trailing ", option: ...", and anything else aborts the dump so
+# a committed file the admin install refuses never lands.
+normalized="$tmp.plain"
+if ! awk '
+  /^[[:space:]]*$/ { print; next }
+  /^[[:space:]]*#/ { print; next }
+  /^(tap|brew|cask) "[^"]+"[[:space:]]*(,.*)?$/ {
+    line = $0
+    sub(/[[:space:]]*,.*$/, "", line)
+    print line
+    next
+  }
+  { print "dots-brewfile-dump: unexpected Brewfile line: " $0 > "/dev/stderr"; bad = 1 }
+  END { exit bad }
+' "$tmp" >"$normalized"; then
+  rm -f "$normalized"
+  exit 1
+fi
+chmod 644 "$normalized"
+mv "$normalized" "$dest"

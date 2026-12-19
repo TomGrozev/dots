@@ -1,0 +1,63 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@hyperlogue/r3':
+        specifier: 2.11.1
+        version: 2.11.1
+
+packages:
+
+  '@hyperlogue/r3-darwin-arm64@2.11.1':
+    resolution: {integrity: sha512-HRtuGR/7dEmSJg9h7qjtToNND6KeL7H9daA/DBYQUOM5TGR2N0iRoGpowaOc1xppiGpfggCUeGtUXY45jFQkSg==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@hyperlogue/r3-darwin-x64@2.11.1':
+    resolution: {integrity: sha512-Um6MhAy+tlFl/dDwWCy+qtCbhMYimYRg1aYqU/ZKuCQnjQayZtZpkKW+nW/KLLlP0daz/q1d58CGDIW7GKwngQ==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@hyperlogue/r3-linux-arm64@2.11.1':
+    resolution: {integrity: sha512-hjiAo0aueD9Du9PgfxCrqfh1OPPzAOsxylH4Ph9hQuwNxdm8FkQfDzW9MQKOP8Vyu+I3AB6Qq1+4+jBN2+w6NQ==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@hyperlogue/r3-linux-x64@2.11.1':
+    resolution: {integrity: sha512-cgYAAoYR/QmcVpnJXRym5Iwl4wsbs4IhpJb5DxcIZE1HxyjVZK8dySHu1Lk5H4tPfKRxuoDa99jE/wAA3NaP/A==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@hyperlogue/r3@2.11.1':
+    resolution: {integrity: sha512-/O7rwdfh34QNJ60Y7jVKlJ7MLPjYKSfq5zyui7fK1B0at19E2rHFk7YkuJPyggrec9sAnJcH8Zp6ptNDhHeY3g==}
+    engines: {node: '>=18'}
+    hasBin: true
+
+snapshots:
+
+  '@hyperlogue/r3-darwin-arm64@2.11.1':
+    optional: true
+
+  '@hyperlogue/r3-darwin-x64@2.11.1':
+    optional: true
+
+  '@hyperlogue/r3-linux-arm64@2.11.1':
+    optional: true
+
+  '@hyperlogue/r3-linux-x64@2.11.1':
+    optional: true
+
+  '@hyperlogue/r3@2.11.1':
+    optionalDependencies:
+      '@hyperlogue/r3-darwin-arm64': 2.11.1
+      '@hyperlogue/r3-darwin-x64': 2.11.1
+      '@hyperlogue/r3-linux-arm64': 2.11.1
+      '@hyperlogue/r3-linux-x64': 2.11.1

@@ -54,12 +54,10 @@
     rn = branch -m
 
     please = push --force-with-lease
-    publish = "!git push -u origin $(git rev-parse --abbrev-ref HEAD)"
-    publish = "!f() { git push -u ${1:-origin} $(git rev-parse --abbrev-ref HEAD);  }; f"
 
     unstage = reset -q HEAD
     discard = checkout --
-    uncomit = reset --mised HEAD~
+    uncomit = reset --mixed HEAD~
 
     # Take the agent's commits as your own, signed: rebase the commits since
     # <base> (default: this branch's upstream) and re-author each one. Nothing
@@ -68,6 +66,9 @@
     adopt = "!f() { b=$1; [ -n \"$b\" ] || b=$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}'); git rebase --exec 'git commit --amend --no-edit --reset-author -S' \"$b\"; }; f"
 
     l = log --graph --decorate --oneline --all
+
+[push]
+	autoSetupRemote = true
 
 [gpg]
 	program = gpg

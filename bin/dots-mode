@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Print which profile this machine is: linux-host, macos, devcontainer or
+# agent-pod. One script so install.sh, dots-update and helper scripts agree.
+# Runs on macOS bash 3.2 (no mapfile, no associative arrays).
+#
+# Precedence: an explicit AGENT_POD pod wins over everything (it runs inside a
+# container); Darwin is macOS; a devcontainer is a container with no user
+# namespaces; everything else is the owner's Linux host.
+
+set -u
+
+if [ "${AGENT_POD:-false}" = "true" ]; then
+  dots_mode=agent-pod
+elif [ "$(uname -s)" = "Darwin" ]; then
+  dots_mode=macos
+elif [ "${DEVCONTAINER:-false}" = "true" ] || [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
+  dots_mode=devcontainer
+else
+  dots_mode=linux-host
+fi
+
+# --desktop is a host capability flag for the Polar desktop: true only on the
+# owner's Linux host with Hyprland installed. It does not consult $DISPLAY,
+# because dots-update also runs over SSH or from a timer.
+if [ "${1:-}" = "--desktop" ]; then
+  [ "$dots_mode" = linux-host ] && command -v Hyprland >/dev/null 2>&1
+  exit $?
+fi
+
+printf '%s\n' "$dots_mode"

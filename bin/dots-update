@@ -11,7 +11,6 @@
 
 set -u
 
-UNAME_OS=$(uname -s)
 CACHE_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/dots/updates"
 
 info() { printf '%s\n' "$*"; }
@@ -38,6 +37,13 @@ BIN_DIR=$(script_dir "$0") || {
   exit 1
 }
 REPO_DIR=$(cd "$BIN_DIR/.." && pwd -P)
+
+# Mode comes from bin/dots-mode so an SSH session still runs the desktop
+# steps: a raw $DISPLAY test would classify the host as headless.
+DOTS_MODE=$("$BIN_DIR/dots-mode") || {
+  warn "cannot determine this machine's mode"
+  exit 1
+}
 
 # A systemd unit and launchd start with a minimal PATH, so the two Homebrew
 # prefixes are checked before PATH.
@@ -95,8 +101,8 @@ check_updates() {
   local updates status repo_count aur_count aur_updates
   local brew formulas casks formula_count cask_count prefix
 
-  case $UNAME_OS in
-  Linux)
+  case $DOTS_MODE in
+  linux-host)
     if [ ! -f /etc/arch-release ]; then
       warn "no update check for this Linux (only Arch is supported)"
       return 1
@@ -123,7 +129,7 @@ check_updates() {
     fi
     UPDATE_COUNT=$((repo_count + aur_count))
     ;;
-  Darwin)
+  macos)
     brew=$(find_brew)
     if [ -z "$brew" ]; then
       warn "brew not found"
@@ -149,7 +155,7 @@ check_updates() {
     UPDATE_COUNT=$((formula_count + cask_count))
     ;;
   *)
-    warn "no update check for $UNAME_OS"
+    warn "no update check for $DOTS_MODE"
     return 1
     ;;
   esac
@@ -159,7 +165,7 @@ run_check() {
   local previous
   previous=$(read_cached_count)
   check_updates || return 1
-  if [ "$UNAME_OS" = Darwin ]; then
+  if [ "$DOTS_MODE" = macos ]; then
     notify_macos "${previous:-}" "$UPDATE_COUNT"
   fi
   write_cache || return 1
@@ -190,8 +196,8 @@ pull_dotfiles() {
 # The package upgrade keeps its prompts: the user reviews the transaction.
 upgrade_packages() {
   local brew
-  case $UNAME_OS in
-  Linux)
+  case $DOTS_MODE in
+  linux-host)
     if [ ! -f /etc/arch-release ]; then
       info "==> No package upgrade for this Linux, skipping"
       return 0
@@ -204,7 +210,7 @@ upgrade_packages() {
     info "==> Upgrading Arch packages (yay -Syu)"
     yay -Syu || return 1
     ;;
-  Darwin)
+  macos)
     brew=$(find_brew)
     if [ -z "$brew" ]; then
       warn "brew not found, skipping the package upgrade"
@@ -215,7 +221,7 @@ upgrade_packages() {
     "$REPO_DIR/bin/dots-brew" upgrade || return 1
     ;;
   *)
-    info "==> No package upgrade for this system, skipping"
+    info "==> No package upgrade for $DOTS_MODE, skipping"
     ;;
   esac
   return 0
@@ -228,8 +234,8 @@ run_update() {
     exit 1
   fi
   info ""
-  info "==> Running install.sh"
-  if ! bash "$REPO_DIR/install.sh"; then
+  info "==> Running install.sh --refresh"
+  if ! bash "$REPO_DIR/install.sh" --refresh; then
     warn "install.sh failed"
     exit 1
   fi

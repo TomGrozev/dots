@@ -59,7 +59,7 @@ Use `coder secret update omp-agent-<name>` with the same input after rotating a 
 {"human":{"name":"<your name>","email":"<your id>+<your user>@users.noreply.github.com"},
  "github":{"owner":"<your user>","user":"<agent-user>","id":<id>,
            "email":"<id>+<agent-user>@users.noreply.github.com","signingKey":"<16 hex characters>"},
- "forgejo":{"host":"<forgejo host>","sshHost":"ssh.<forgejo host>","user":"<agent-user>","email":"<agent email>"}}
+ "forgejo":{"host":"<forgejo host>","user":"<agent-user>","email":"<agent email>"}}
 ```
 
 A missing `github` or `forgejo` section disables that forge. No path or name is hardcoded in tools; everything comes from this file.
@@ -69,15 +69,18 @@ Tools that read it:
 - `bin/omp-sandbox`: sets the commit identity for omp on hosts and devcontainers.
 - `bin/repo-protect`: applies branch protection.
 
-Forge detection: a remote URL whose host is `github.com` is GitHub; a host equal to `forgejo.host` or `forgejo.sshHost` is Forgejo; anything else is an error.
+Forge detection: a remote URL whose host is `github.com` is GitHub; a host equal to `forgejo.host` is Forgejo (ssh runs on that same host); anything else is an error.
 
 The commit email is `<id>+<user>@users.noreply.github.com`, which links the commits to the account. The wrapper copies or imports the keyring into a private temp dir so gpg can write there, and configures git to sign with the fingerprint of the key in that keyring.
 
 `bin/omp-sandbox` is installed as `~/.local/bin/omp` on Linux and macOS hosts and in Coder devcontainers, running omp as the agent identity:
 
-- **Linux host**: omp runs inside a bubblewrap sandbox, with the agent keyring copied/imported into the sandbox and the human keyring, SSH agent and `~/.config/gh` out of reach.
+- **Linux host**: omp runs inside a bubblewrap sandbox, with the agent keyring copied/imported into the sandbox and the human keyring, SSH agent and `~/.config/gh` out of reach. The projects tree (`~/Projects`, `~/go`) is read-only; only the launch repo (plus `OMP_SANDBOX_RW` paths) is writable, and inside it the common git dir's `hooks/` and `config` are bound read-only. Agent state and the writable parts of `~/.omp/agent` (sessions, caches, databases, memory) stay writable while the rest (`config.yml`, `extensions/`, `skills/`, `rules/`) is read-only; toolchain caches are private under `~/.cache/omp-agent`.
 - **macOS host**: macOS has no mount or user namespaces, so bubblewrap cannot run; the wrapper instead applies a Seatbelt profile through `/usr/bin/sandbox-exec` (deprecated by Apple, so the wrapper probes it and fails closed rather than running omp unsandboxed). The profile hides the home directory except allowlisted trees (agent state, toolchain caches, projects, and the dots checkout read-only), keeps the human keyring, `~/.ssh`, `~/.config/gh`, the Keychain, LaunchServices/Apple Events and the SSH agent out of reach, and denies writes outside allowlisted state/cache/project/temp paths. It uses the same per-launch agent environment as a devcontainer; omp itself stays Homebrew-managed.
-- **Coder devcontainer**: the pod's seccomp/capability policy blocks user namespaces, so the wrapper does not use bubblewrap. It launches only the omp process tree with a per-launch agent environment: a temp `GNUPGHOME` built from `~/.config/omp-agent` (populated from Coder user secrets), a generated `GIT_CONFIG_GLOBAL` including human `~/.gitconfig` plus agent wiring, the agent `GH_TOKEN`/gh config, and an `fj` shim using the agent login. Interactive shells and their files are untouched; missing or invalid config falls back to `omp-agent` with signing off, never the human identity.
+- **Coder devcontainer**: the workspace's seccomp policy blocks user namespaces, so the wrapper does not use bubblewrap. It launches the omp process tree under a Landlock filesystem domain via `setpriv`: writes are confined to the launch repo, `OMP_SANDBOX_RW` paths, omp's writable state paths, `~/.cache/omp-agent`, `/tmp` and `/dev`, and other processes' environment and memory (`/proc/<pid>/environ`) are denied. Landlock adds rights only, so it cannot make `.git/config` or `hooks/` read-only inside the writable repo: the wrapper snapshots them before omp starts, detects any change after it exits and prompts to restore (restoring automatically when stdin is not a TTY). It does not isolate reads of anything the container user can read, network access, or process visibility. The per-launch agent environment (temp `GNUPGHOME`, generated `GIT_CONFIG_GLOBAL`, agent `GH_TOKEN`/gh config, `fj` shim) comes from `~/.config/omp-agent`, populated from Coder user secrets.
+- **Agent pod**: an unattended Kelos pod runs headless omp with a baked identity and an image-owned toolchain, so it stays outside the wrapper; the wrapper fails closed to host behaviour when dots-mode reports a kind it does not sandbox.
+
+The goal is credential isolation, not a full jail: no mode holds a key that could sign as the human. Missing or invalid config falls back to `omp-agent` with signing off, never the human identity.
 
 `bin/ompweb-sandbox` (linked beside it as `~/.local/bin/ompweb-sandbox` and exported as `OMP_WEB_OMP_BIN` by `.zshenv`) routes ompweb's sessions through the same wrapper. ompweb does not run `omp` on PATH: it spawns its own fork build (`ompweb-omp`) and skips its own runner fetch when `OMP_WEB_OMP_BIN` is set, so the wrapper resolves that runner from the `Update omp` pointer or the pinned release and runs it through `omp-sandbox`.
 
@@ -89,12 +92,12 @@ Run `bin/agent-forge-setup` on the machine that keeps the credentials, Linux or 
 
 The wizard has nine stages:
 
-1. Config directory and your identity. Creates `~/.config/omp-agent` at mode 700 and records your name and GitHub noreply email for the `Co-authored-by` trailers.
+1. Config directory and your identity. Creates `~/.config/omp-agent` at mode 700 and records your name and GitHub noreply email in `config.json` (the agent pod adds your `Co-authored-by` trailer from it; sandbox commits carry none).
 2. GitHub machine account. Opens the signup page, asks for the account login, then walks through adding it as a collaborator on your repos.
 3. GitHub token. A classic PAT with the `repo` scope, checked with `gh api user` using that token, then written to `github/token` at mode 600. The account id from the API gives the commit email.
 4. GitHub signing key. An unprotected Ed25519 key in `github/gnupg`, with its public half pasted into the machine account's GPG keys page. `signingKey` records the last 16 characters of its fingerprint.
-5. Forgejo instance and agent account. Host, SSH host, agent user and email. Answer no to leave Forgejo disabled.
-6. Forgejo SSH key. An Ed25519 key in `forgejo/`, and the server's host key scanned into `known_hosts` after you confirm its fingerprint.
+5. Forgejo instance and agent account. Host, agent user and email. Answer no to leave Forgejo disabled.
+6. Forgejo SSH key. An Ed25519 key in `forgejo/`, and `forgejo.host`'s host key scanned into `known_hosts` after you confirm its fingerprint.
 7. Forgejo signing key. An unprotected Ed25519 key in `forgejo/gnupg`.
 8. Forgejo registration. The wizard asks for the agent's password (hidden, never written), adds the SSH key and the GPG key through the API, creates an `fj` token and writes `forgejo/fj/forgejo-cli/keys.json`.
 9. Summary and checks. Shows the file layout and `config.json`, then offers read-only checks: `gh api user` as the agent, `ssh -T` to Forgejo with the agent key, and `fj whoami`.
@@ -111,7 +114,7 @@ The agent may push any branch except protected refs: the repo's default branch, 
 
 Two guards apply the same rule. The forge is the boundary: the rulesets from `repo-protect` refuse the writes at the server. The config hook `agent-push-guard` refuses the same refs on the client before anything is sent, and lets the repo's own hooks run after it; it needs git 2.54 or later, and on older git the forge is the only guard. Never skip or edit a hook.
 
-Commit authorship marks agent commits: the commits carry the agent's own GPG signature and its `Co-authored-by` trailer, not a branch-name prefix.
+Commit authorship marks agent commits: they carry the agent's own GPG signature, authored and committed as the agent account. `bin/omp-sandbox` never reads the human name from `config.json`, so sandbox commits carry no `Co-authored-by` trailer. The one exception is the agent pod: `install.sh` bakes a `coauthor-trailer` hook from the pod's `~/.config/omp-agent/` secret when it holds `human.name` and `human.email`, and that hook appends your trailer to the pod's commits.
 
 ## Pushing a branch
 

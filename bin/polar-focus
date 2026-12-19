@@ -4,7 +4,7 @@
 # Noctalia surfaces, so they are driven through IPC.
 set -euo pipefail
 
-state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/polar
+state_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/polar
 dnd_before=$state_dir/dnd-before-focus
 
 usage() {
@@ -15,7 +15,7 @@ Toggle focus mode: gaps and border shrink to nothing, dimming stops, the bar
 hides and notifications are muted. Run it again to restore everything.
 
 State lives in the Hyprland config (Polar.set_state) and in
-$XDG_STATE_HOME/polar/. The DND state saved on entry is restored on exit.
+$XDG_RUNTIME_DIR/polar/. The DND state saved on entry is restored on exit.
 EOF
 }
 

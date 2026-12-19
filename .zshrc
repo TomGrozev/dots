@@ -1,23 +1,38 @@
-if [[ -z "$ZELLIJ" && -z "$REX_SESSION" && -z "$REX_BLOCK" ]] && [[ "${ZELLIJ_AUTOATTACH:-1}" != "0" ]] && [[ "$TERM" != "dumb" ]] && command -v zellij &>/dev/null; then
-  # Auto-attach to (or create) the main session. No kill-on-wedge heuristic:
-  # a slow `list-sessions` on a loaded host must never destroy a session holding
-  # live work. ZELLIJ_AUTOATTACH=0 opts out (scripts, non-interactive shells).
-  # Rex is already a multiplexer, so its blocks (REX_SESSION/REX_BLOCK) skip it.
-  zellij attach -c main
-  exit
+# Enable Powerlevel10k instant prompt. Must stay at the top of ~/.zshrc:
+# anything that may print or read stdin has to run above this block.
+if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
+  source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
 fi
 
 # ~/.local/bin must stay ahead of Homebrew: .zprofile's brew shellenv runs
-# after .zshenv and prepends /opt/homebrew/bin, which would shadow the
+# before .zshrc and prepends /opt/homebrew/bin, which would shadow the
 # omp-sandbox wrapper with Homebrew's omp.
 export PATH="$HOME/.local/bin:$PATH"
 
-# Enable Powerlevel10k instant prompt. Should stay close to the top of ~/.zshrc.
-# Initialization code that may require console input (password prompts, [y/n]
-# confirmations, etc.) must go above this block; everything else may go below.
-# if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
-#   source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
-# fi
+# Keys come from the login keyring, which needs D-Bus: inside a sandbox (or a
+# devcontainer) there is no session bus, and secret-tool fails loudly. A failed
+# lookup must not clobber a key the caller already exported: a sandboxed omp
+# resolves the secrets on the host and passes them in. Interactive shells only;
+# non-interactive consumers resolve their own secrets.
+_lookup_key() {
+  command -v secret-tool >/dev/null 2>&1 || return 1
+  [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 1
+  secret-tool lookup service "$1" 2>/dev/null
+}
+
+if [[ "$(uname)" == "Darwin" ]]; then
+  key=$(security find-generic-password -s anthropic-oauth-token -w 2>/dev/null) &&
+    export ANTHROPIC_OAUTH_TOKEN="$key"
+  key=$(security find-generic-password -s neuralwatt-api-key -w 2>/dev/null) &&
+    export NEURALWATT_API_KEY="$key"
+else
+  key=$(_lookup_key anthropic-oauth-token) && [ -n "$key" ] &&
+    export ANTHROPIC_OAUTH_TOKEN="$key"
+  key=$(_lookup_key neuralwatt-api-key) && [ -n "$key" ] &&
+    export NEURALWATT_API_KEY="$key"
+fi
+unset key
+unset -f _lookup_key
 
 # If you come from bash you might have to change your $PATH.
 # export PATH=$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH
@@ -91,7 +106,7 @@ ZSH_THEME="powerlevel10k/powerlevel10k"
 # Custom plugins may be added to $ZSH_CUSTOM/plugins/
 # Example format: plugins=(rails git textmate ruby lighthouse)
 # Add wisely, as too many plugins slow down shell startup.
-plugins=(git docker zsh-autosuggestions zsh-syntax-highlighting vi-mode kubectl asdf)
+plugins=(git docker zsh-autosuggestions vi-mode kubectl)
 
 # Custom plugins — only load if installed (avoids console output warnings in devcontainers)
 for _p in zsh-you-should-use zsh-bat fzf-tab; do
@@ -156,19 +171,18 @@ function y() {
 
 eval "$(zoxide init zsh)"
 
-[ -f ~/.fzf.zsh ] && source ~/.fzf.zsh
+# mise manages tool versions and pinned release binaries.
+command -v mise >/dev/null 2>&1 && eval "$(mise activate zsh)"
 
-# ── Zellij ──────────────────────────────────────────────────────────────
-
-# Aliases
-alias zj='zellij'
-alias zja='zellij attach'
-alias zjls='zellij list-sessions'
-alias zjk='zellij kill-session'
-alias zjka='zellij kill-all-sessions'
+command -v fzf >/dev/null 2>&1 && source <(fzf --zsh)
 
 # Arch packages Task (taskfile.dev) as `go-task`, because `task` belongs to the
 # taskwarrior package in the same repo. Upstream docs and CI use `task`, so
 # expose the upstream name here. Interactive shells only: scripts and git hooks
 # see no aliases, so those must call `go-task` or resolve it themselves.
 alias task='go-task'
+
+# zsh-syntax-highlighting must be sourced last so it sees every final widget.
+_syntax_highlighting="${ZSH_CUSTOM:-$ZSH/custom}/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
+[[ -r "$_syntax_highlighting" ]] && source "$_syntax_highlighting"
+unset _syntax_highlighting

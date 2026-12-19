@@ -3,20 +3,10 @@
 # .omp/merge-config.py. It names only the keys it changes; everything else is
 # inherited from the base config.
 #
-# Threat model in a devcontainer: rootless, disposable filesystem, and
-# unattended (no human to answer a prompt). Credential theft is not cheap:
-# containers routinely see forwarded SSH agents, mounted ~/.aws and injected
-# tokens, so the base config's credential denies apply here unchanged.
-
-# --- bash command policy -------------------------------------------------------
-# The base config's bash.patterns is the single source: its denies apply here
-# as written, and approvalMode: yolo ignores omp's built-in critical-command
-# guard, so they are the only catastrophic guard. Only the base list's `prompt`
-# rules are dropped: nobody answers a prompt, so the call would fail, and the
-# command falls through to the blanket allow instead. `merge:` is read by
-# merge-config.py and never reaches omp.
-merge:
-  dropBashPrompts: true
+# The owner is present in a devcontainer and answers prompts, so the base
+# config's bash.patterns apply unchanged, including its `prompt` rules. The
+# container sees forwarded SSH agents, mounted ~/.aws and injected tokens, so
+# the base config's credential denies stay the guard.
 
 # --- No self-updating in an image-built container ----------------------------
 # The devcontainers repo rebuilds the image with a new omp, and a container's

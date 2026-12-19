@@ -20,7 +20,6 @@ fd
 bat
 git-delta
 neovim
-zellij
 yazi
 poppler
 github-cli
@@ -39,7 +38,15 @@ wl-clipboard
 wtype
 hyprland
 hyprtoolkit
+hyprland-guiutils
 noctalia
+uwsm
+fuzzel
+thunar
+ttf-firacode-nerd
+xdg-desktop-portal-hyprland
+xdg-desktop-portal-gtk
+mise
 socat
 python-pillow
 tesseract

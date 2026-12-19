@@ -2,16 +2,28 @@
 
 # omp-sandbox: run omp with the agent identity rather than the human's.
 #
-# Three modes. On a plain Linux host this is a bubblewrap sandbox. In a Coder
-# devcontainer (DEVCONTAINER=true) the pod's seccomp policy blocks user
-# namespaces, so bwrap cannot start; the container is the boundary and this
-# script launches only omp's process tree with a per-launch agent environment,
-# leaving the interactive human shell untouched. On macOS the same env-only
-# launch runs under Seatbelt (sandbox-exec, deprecated but present): there is
-# no mount namespace or tmpfs, so home data is hidden by an SBPL read
-# allowlist, the host Keychain, LaunchServices and the SSH agent socket are
-# denied, and a missing or failing sandbox-exec fails closed rather than
-# running omp unsandboxed.
+# Four machine kinds, selected by bin/dots-mode (dots-mode falls back to
+# linux-host/macos when it is missing, never to devcontainer):
+#   linux-host  bubblewrap sandbox (user namespaces available)
+#   macos       Seatbelt via sandbox-exec (deprecated but present): no mount
+#               namespace or tmpfs, so home data is hidden by an SBPL read
+#               allowlist and the same writable/read-only rules are expressed
+#               as SBPL rules
+#   devcontainer  a Coder workspace whose seccomp policy blocks user
+#               namespaces. omp runs under a Landlock filesystem domain
+#               (setpriv --landlock-*): writes are confined to the launch
+#               repo, OMP_SANDBOX_RW paths, omp's writable state paths,
+#               ~/.cache/omp-agent, /tmp and /dev, and other processes' env
+#               and memory (/proc/<pid>/environ) are denied. It does not
+#               isolate reads of anything the container user (UID 1000) can
+#               read, network access, or process visibility/signals. Landlock
+#               only adds rights, so it cannot make .git/config or hooks
+#               read-only inside the writable repo: the wrapper snapshots them
+#               before omp starts and detects any change after omp exits,
+#               prompting to restore (or restoring automatically when stdin is
+#               not a TTY).
+#   agent-pod   unattended Kelos pod; omp-sandbox fails closed to host
+#               behaviour rather than skipping the sandbox
 #
 # The goal is credential isolation, not a full jail. The agent commits and
 # pushes as its own bot identity on a branch and opens a pull request; merging
@@ -20,13 +32,31 @@
 # bus, no SSH agent, no ~/.config/gh and no token for any account but the
 # agent's own.
 #
-# Writable trees are a narrow allowlist: agent state (~/.omp/agent,
-# ~/.omp/{logs,cache,debug,wt}, the snap-compaction ledger), toolchain caches
-# (~/.cache/{uv,pip,bun,go-build,ms-playwright,omp}, ~/.bun/install/cache,
-# ~/.cargo/{registry,git}), and the projects the agent works in (~/Projects,
-# ~/go, ~/.config/r3, ~/.local run-time state). Everything the host later
-# executes is read-only, and a later read-only bind shadows any earlier
-# writable one. Mounts below carry the details and their reasons.
+# Writable trees are a narrow allowlist. The projects tree (~/Projects, ~/go)
+# is read-only; only the launch repo (the git toplevel of the cwd, or the cwd
+# when it is not inside a repo) is writable, plus any paths listed in
+# OMP_SANDBOX_RW (colon-separated). When the git dir or common dir lies
+# outside the launch repo (linked worktree, submodule checkout), both are
+# writable too. Git metadata stays read-only: the common dir's config, hooks/
+# and config.worktree, every modules/**/config, modules/**/hooks and
+# worktrees/*/config.worktree. Mount and Seatbelt modes bind each existing
+# path read-only; every mode snapshots the whole set before the session and
+# diffs/restores it after the session. In devcontainer mode a perl
+# subreaper kills every descendant the agent detached before that review
+# (without perl, only the process group is killed). The snapshot persists
+# under ~/.local/state/omp-sandbox/<hash>/ (outside every writable rule).
+# The next launch for that repo checks it again, but only for hook changes
+# and config keys that run code (core.fsmonitor, core.hooksPath, alias.*,
+# filter drivers and similar), resetting just those keys, so the owner's own
+# edits between sessions are kept. Agent state
+# (~/.omp/{logs,cache,debug,wt}, the
+# snap-compaction ledger) and the writable parts of ~/.omp/agent (sessions,
+# caches, databases, memory) are writable while the rest of ~/.omp/agent
+# (config.yml, extensions/, skills/, rules/) is read-only. Toolchain caches
+# are private to the agent under ~/.cache/omp-agent/<tool>; the human's caches
+# and tool install trees are read-only. Everything the host later executes is
+# read-only, and a later read-only bind shadows any earlier writable one.
+# Mounts below carry the details and their reasons.
 #
 # The dots checkout is ~/dots on a host and ~/.config/coderv2/dotfiles in a
 # Coder devcontainer (derived from this script's path). It is read-only because
@@ -48,22 +78,40 @@
 #
 # Interactive shells inside the host sandbox source .zshrc, so they need the
 # read-only oh-my-zsh tree and writable ~/.local run-time state; the login
-# keyring, ~/.config/gh and the SSH agent stay out of reach. Outside omp in a
-# devcontainer, shells are normal human shells.
+# keyring, ~/.config/gh and the SSH agent stay out of reach. ~/.local/state/mise
+# (mise's trust store) stays read-only and MISE_STATE_DIR points at a private
+# dir under ~/.cache/omp-agent, so the agent cannot trust a repo config the
+# owner later loads. Outside omp in a devcontainer, shells are normal human
+# shells.
 #
 # Escape hatch: OMP_NO_SANDBOX=1 runs the real omp with the caller's env.
 # On a host `omp update` bypasses the sandbox for that invocation only, and a
 # detached host-side update runs at most once per OMP_UPDATE_INTERVAL seconds
 # (default 86400; 0 disables); the devcontainer image owns omp there.
+# OMP_SANDBOX_NO_LANDLOCK=1 runs the devcontainer launch without Landlock
+# (unrestricted, with a warning).
 # OMP_SANDBOX_BWRAP overrides the bwrap path; setup failures fail closed.
 # OMP_SANDBOX_EXEC='command' runs that command with the agent environment.
+# OMP_SANDBOX_PRINT=1 prints the generated bwrap argv, SBPL profile or
+# devcontainer setpriv argv and exits.
+#
+# Sandbox contract env vars exported into omp's environment: OMP_SANDBOX names
+# the mode (bwrap, landlock or seatbelt; unset when a devcontainer runs with
+# OMP_SANDBOX_NO_LANDLOCK=1), OMP_SANDBOX_WRITABLE is the colon-separated list
+# of person-relevant writable roots (launch repo, OMP_SANDBOX_RW entries, git
+# dir outside the launch repo, ~/dots with OMP_SANDBOX_DOTS_RW=1, ~/.omp/wt),
+# and OMP_SANDBOX_RESTART_FILE is a per-launch request file under
+# ~/.omp/cache/omp-sandbox that omp's /sandbox-restart command writes. After
+# omp exits, a non-empty request file makes the wrapper validate the session
+# path, prompt on /dev/tty for new session directories to make writable, run
+# the post-session review, and re-exec itself with --resume.
 #
 # `coder ssh -A -G <workspace>` forwards the human's SSH and GPG for signing in
 # a devcontainer; omp started through this wrapper still uses the agent's own
 # identity.
 #
 # Runs on bash 4+ (macOS ships bash 3.2; the script re-execs under Homebrew
-# bash when needed). Modes: Linux bubblewrap, Coder devcontainer env-only,
+# bash when needed). Modes: Linux bubblewrap, Coder devcontainer Landlock,
 # macOS Seatbelt.
 
 set -u
@@ -92,6 +140,20 @@ if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
   OMP_SANDBOX_REEXEC=1 exec "$reexec_bash" "$0" "$@"
 fi
 unset OMP_SANDBOX_REEXEC
+
+# Snapshot the caller's environment so a restart re-exec starts from the
+# original credentials, PATH, TMPDIR and OMP_SANDBOX_* values rather than the
+# agent-only environment this wrapper exports for the sandboxed run.
+orig_env_names=()
+while IFS= read -r _env_name; do
+  orig_env_names+=("$_env_name")
+done < <(compgen -e)
+declare -A orig_env_values=()
+for _env_name in "${orig_env_names[@]}"; do
+  orig_env_values[$_env_name]=${!_env_name}
+done
+unset _env_name
+orig_args=("$@")
 
 # On-demand embedding runtime: omp installs fastembed, whose onnxruntime-node
 # postinstall downloads a CUDA build from GitHub unless told to skip. That
@@ -134,6 +196,25 @@ script_path=$(real_path "$0") || {
 # ~/dots on a host, ~/.config/coderv2/dotfiles in a Coder devcontainer.
 dots_dir=$(dirname "$(dirname "$script_path")")
 
+# Which kind of machine this is. Only devcontainer skips bwrap; a missing or
+# failing dots-mode fails closed to linux-host or macos.
+dots_mode=""
+if [ -x "$dots_dir/bin/dots-mode" ]; then
+  dots_mode=$("$dots_dir/bin/dots-mode" 2>/dev/null) || dots_mode=""
+elif command -v dots-mode >/dev/null 2>&1; then
+  dots_mode=$(dots-mode 2>/dev/null) || dots_mode=""
+fi
+case "$dots_mode" in
+linux-host | macos | devcontainer | agent-pod) ;;
+*)
+  if [ "$os" = "Darwin" ]; then
+    dots_mode=macos
+  else
+    dots_mode=linux-host
+  fi
+  ;;
+esac
+
 # The real binary is installed outside ~/.local/bin, because ~/.local/bin/omp
 # is the wrapper symlink on a plain host. Fall back to a PATH scan for images
 # and odd installs, still skipping any entry that resolves to this script.
@@ -165,7 +246,7 @@ fi
 # A process cannot apply a second restrictive Seatbelt profile (sandbox_apply
 # returns 71), so when OMP_SANDBOX is set and the probe proves we are already
 # sandboxed, run the real omp directly.
-if [ "$os" = "Darwin" ] && [ -n "${OMP_SANDBOX:-}" ] && [ "${DEVCONTAINER:-}" != "true" ]; then
+if [ "$os" = "Darwin" ] && [ -n "${OMP_SANDBOX:-}" ] && [ "$dots_mode" != "devcontainer" ]; then
   probe_rc=0
   /usr/bin/sandbox-exec -p '(version 1)(allow default)' -- /usr/bin/true >/dev/null 2>&1 || probe_rc=$?
   if [ "$probe_rc" -eq 71 ]; then
@@ -190,7 +271,7 @@ if [ "${1:-}" = "update" ]; then
       ;;
     esac
     exit 1
-  elif [ "${DEVCONTAINER:-}" != "true" ]; then
+  elif [ "$dots_mode" != "devcontainer" ]; then
     warn "omp update runs outside the sandbox (it rewrites ~/.local/lib/omp)"
     PATH="$(dirname "$real_omp"):$PATH" exec "$real_omp" "$@"
   fi
@@ -278,7 +359,7 @@ omp_host_update() {
 # omp unless it lives at ~/.local/lib/omp/omp, so there is no host-side update
 # to run there. OMP_SANDBOX and OMP_SANDBOX_EXEC are re-entry/probe runs.
 if [ -z "${OMP_SANDBOX:-}" ] && [ -z "${OMP_SANDBOX_EXEC:-}" ] &&
-  [ "${DEVCONTAINER:-}" != "true" ]; then
+  [ -z "${OMP_SANDBOX_PRINT:-}" ] && [ "$dots_mode" != "devcontainer" ]; then
   if [ "$os" != "Darwin" ] || [ "$real_omp" = "$HOME/.local/lib/omp/omp" ]; then
     omp_host_update
   fi
@@ -287,6 +368,15 @@ fi
 home_dir=$HOME
 uid=$(id -u)
 runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$uid}
+agent_config=${OMP_AGENT_CONFIG_DIR:-$home_dir/.config/omp-agent}
+
+# The human's GPG homedir, resolved once on the host with GNUPGHOME cleared so
+# the generated agent keyring never affects it.
+human_gpg=""
+if command -v gpgconf >/dev/null 2>&1; then
+  human_gpg=$(env -u GNUPGHOME gpgconf --list-dirs homedir 2>/dev/null) || human_gpg=""
+fi
+[ -n "$human_gpg" ] || human_gpg="$home_dir/.gnupg"
 
 case "${OMP_SANDBOX_DOTS_RW:-}" in
 1 | true | yes) dots_rw=1 ;;
@@ -298,33 +388,1061 @@ case "${OMP_SANDBOX_PLUGINS_RW:-}" in
 *) plugins_rw=0 ;;
 esac
 
+# Persistent git-tamper snapshots and the mode-specific rules that protect
+# them. Created before any mount/sandbox rule so every mode can shadow or deny
+# the path; the sandbox must never be able to write its own baseline. A PRINT
+# run only computes argv, so it creates nothing.
+git_snap_base=$home_dir/.local/state/omp-sandbox
+if [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
+  mkdir -p "$git_snap_base" 2>/dev/null || true
+  [ -d "$git_snap_base" ] && chmod 700 "$git_snap_base" 2>/dev/null || true
+  # mise's trust store lives under ~/.local/state; create it so bwrap can bind
+  # it read-only.
+  mkdir -p "$home_dir/.local/state/mise" 2>/dev/null || true
+fi
+
+# Private toolchain caches for the agent. Sharing the human's uv/pip/bun/go/
+# cargo/npm caches lets a sandboxed process poison what the host later builds
+# or executes, so every cache tool reads from its own tree. Created here (the
+# wrapper runs as the owner) so the bind targets exist. The private state tree
+# replaces the human's ~/.local/state for the agent.
+agent_cache_dir=$home_dir/.cache/omp-agent
+agent_state_dir=$agent_cache_dir/state
+if [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
+  for _cache in uv pip bun go-mod go-build go-env cargo npm mise mise-state; do
+    mkdir -p "$agent_cache_dir/$_cache" 2>/dev/null || true
+  done
+  mkdir -p "$agent_state_dir/zoxide" 2>/dev/null || true
+fi
+export XDG_STATE_HOME="$agent_state_dir"
+export _ZO_DATA_DIR="$agent_state_dir/zoxide"
+export UV_CACHE_DIR="$agent_cache_dir/uv"
+export PIP_CACHE_DIR="$agent_cache_dir/pip"
+export BUN_INSTALL_CACHE_DIR="$agent_cache_dir/bun"
+export GOMODCACHE="$agent_cache_dir/go-mod"
+export GOCACHE="$agent_cache_dir/go-build"
+export GOENV="$agent_cache_dir/go-env/env"
+export CARGO_HOME="$agent_cache_dir/cargo"
+export npm_config_cache="$agent_cache_dir/npm"
+export MISE_CACHE_DIR="$agent_cache_dir/mise"
+export MISE_STATE_DIR="$agent_cache_dir/mise-state"
+
+# The single protected-root table shared by the launch checks, OMP_SANDBOX_RW
+# validation and restart approvals. One "reason|path" per line; an entry path
+# may be empty (skipped). / and the home directory itself are handled by
+# path_refusal_reason before this table. /home and /Users are deliberately
+# absent: a table entry matches every path beneath it.
+protected_roots_table() {
+  local home=$home_dir
+  printf '%s\n' \
+    'system directory|/usr' \
+    'system directory|/etc' \
+    'system directory|/opt' \
+    'system directory|/bin' \
+    'system directory|/sbin' \
+    'system directory|/lib' \
+    'system directory|/lib64' \
+    'shared temp: host sockets|/tmp' \
+    'shared temp: host sockets|/private/tmp' \
+    'shared temp|/var/tmp' \
+    'shared temp|/dev/shm' \
+    "shared temp: host sockets|${TMPDIR:-/tmp}" \
+    'system directory|/var' \
+    'system directory|/run' \
+    'system directory|/proc' \
+    'system directory|/sys' \
+    'system directory|/dev' \
+    'system directory|/mnt' \
+    'system directory|/media' \
+    'system directory|/private' 'system directory|/System' \
+    'system directory|/Library' \
+    'system directory|/private/var/folders' \
+    "holds secrets|$home/.ssh" \
+    "holds secrets|$home/.gnupg" \
+    "holds secrets|$human_gpg" \
+    "holds secrets|$home/.cc-safety-net" \
+    "holds secrets|$home/.config/gh" \
+    "holds secrets|$home/.config/git-bot-identity" \
+    "holds secrets|$home/.local/share/keyrings" \
+    "holds secrets|$home/.local/share/forgejo-cli" \
+    "holds secrets|$home/Library/Keychains" \
+    "holds secrets|$dots_dir/.config/gh" \
+    "sandbox state|$home/.config" \
+    "sandbox state|$home/.local" \
+    "sandbox state|$home/.cache" \
+    "sandbox state|$home/.omp" \
+    "read-only toolchain|$home/.bun" \
+    "read-only toolchain|$home/.cargo" \
+    "read-only toolchain|$home/.asdf" \
+    "read-only toolchain|$home/.oh-my-zsh" \
+    "read-only toolchain|$home/.agents" \
+    "read-only toolchain|$home/.diagram-design" \
+    "holds secrets|$agent_config" \
+    "sandbox state|$git_snap_base"
+  [ "$dots_rw" = 1 ] || printf '%s\n' "read-only checkout|$dots_dir"
+}
+
+# Refuse a resolved path that is or contains a protected root (or lies inside
+# one). Prints the short reason and returns 0 when refused, 1 when allowed.
+path_refusal_reason() {
+  local p=$1 home_real reason ro ro_real r
+  [ -n "$p" ] || {
+    printf 'empty path\n'
+    return 0
+  }
+  if [ "$p" = "/" ]; then
+    printf 'system directory\n'
+    return 0
+  fi
+  home_real=$(real_path "$home_dir" 2>/dev/null) || home_real=$home_dir
+  if path_under "$home_real" "$p" || path_under "$home_dir" "$p"; then
+    printf 'home directory\n'
+    return 0
+  fi
+  while IFS='|' read -r reason ro; do
+    [ -n "$ro" ] || continue
+    ro_real=$(real_path "$ro" 2>/dev/null) || ro_real=""
+    for r in "$ro" "$ro_real"; do
+      [ -n "$r" ] || continue
+      if path_under "$p" "$r" || path_under "$r" "$p"; then
+        printf '%s\n' "$reason"
+        return 0
+      fi
+    done
+  done < <(protected_roots_table)
+  return 1
+}
+
+path_under() {
+  local p=$1 root=${2%/}
+  [ -n "$root" ] || return 1
+  case "$p" in "$root" | "$root/"*) return 0 ;; esac
+  return 1
+}
+
+# Extra writable paths the owner opts into (colon-separated).
+sandbox_rw_paths=()
+if [ -n "${OMP_SANDBOX_RW:-}" ]; then
+  _old_ifs=$IFS
+  IFS=:
+  for _p in $OMP_SANDBOX_RW; do
+    [ -n "$_p" ] || continue
+    _rp=$(real_path "$_p" 2>/dev/null) || _rp=""
+    if [ -z "$_rp" ] || [ ! -e "$_rp" ]; then
+      warn "ignoring OMP_SANDBOX_RW entry $_p: not an existing path"
+      continue
+    fi
+    if _reason=$(path_refusal_reason "$_rp"); then
+      warn "ignoring OMP_SANDBOX_RW entry $_p: refused ($_reason)"
+      continue
+    fi
+    sandbox_rw_paths+=("$_rp")
+  done
+  IFS=$_old_ifs
+fi
+
+# The launch repo is the only project tree writable by default: the git
+# toplevel of the cwd, or the cwd itself outside a repo. Its git metadata
+# (common hooks/ and config, worktree config.worktree) stays read-only.
+pwd_real=$(real_path "$PWD" 2>/dev/null) || pwd_real=$PWD
+launch_root=""
+launch_git_common=""
+launch_git_dir=""
+if _git_info=$(git -C "$PWD" rev-parse --show-toplevel --git-common-dir --git-dir 2>/dev/null); then
+  {
+    IFS= read -r _top
+    IFS= read -r _common
+    IFS= read -r _gitdir
+  } <<<"$_git_info"
+  launch_root=$(real_path "$_top" 2>/dev/null) || launch_root=""
+  if [ -n "$launch_root" ]; then
+    for _item in common gitdir; do
+      if [ "$_item" = common ]; then
+        _raw=$_common
+      else
+        _raw=$_gitdir
+      fi
+      if [ -n "$_raw" ]; then
+        case "$_raw" in /*) ;; *) _raw="$PWD/$_raw" ;; esac
+        _resolved=$(real_path "$_raw" 2>/dev/null) || _resolved=""
+      else
+        _resolved=""
+      fi
+      if [ "$_item" = common ]; then
+        launch_git_common=$_resolved
+      else
+        launch_git_dir=$_resolved
+      fi
+    done
+  fi
+fi
+launch_path=${launch_root:-$pwd_real}
+
+git_tamper_check=0
+git_snap_dir=""
+git_snap_common=""
+git_snap_manifest=""
+git_snap_tree=""
+sandbox_pid=""
+sandbox_session=0
+
+# OMP_SANDBOX_WRITABLE is built from the same lists each mode binds or permits
+# writable, so the extension and the sandbox cannot disagree on the roots.
+sandbox_writable_paths=()
+sandbox_writable_seen=":"
+add_sandbox_writable_path() {
+  local p=$1
+  [ -n "$p" ] || return 0
+  case "$sandbox_writable_seen" in *":$p:"*) return 0 ;; esac
+  sandbox_writable_seen+="$p:"
+  sandbox_writable_paths+=("$p")
+}
+sandbox_writable_value_for() {
+  local launch_ok=$1 p
+  local IFS=$':'
+  sandbox_writable_paths=()
+  sandbox_writable_seen=":"
+  [ "$launch_ok" = 1 ] && add_sandbox_writable_path "$launch_path"
+  for p in "${sandbox_rw_paths[@]}"; do
+    add_sandbox_writable_path "$p"
+  done
+  for p in "${git_extra_rw_paths[@]}"; do
+    add_sandbox_writable_path "$p"
+  done
+  [ "$dots_rw" = 1 ] && add_sandbox_writable_path "$dots_dir"
+  add_sandbox_writable_path "$home_dir/.omp/wt"
+  printf '%s' "${sandbox_writable_paths[*]}"
+}
+
+hash_stream() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | cut -d' ' -f1
+  else
+    cksum | tr ' ' '-'
+  fi
+}
+
+hash_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$1" 2>/dev/null | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "$1" 2>/dev/null | cut -d' ' -f1
+  else
+    cksum -- "$1" 2>/dev/null
+  fi
+}
+
+hash_string() {
+  printf '%s' "$1" | hash_stream
+}
+
+file_mode() {
+  stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1" 2>/dev/null || true
+}
+
+# Drop only branch.<name>.remote and branch.<name>.merge assignments (plus
+# branch section headers that would be left empty) so push.autoSetupRemote's
+# writes are not reported as tampering. Everything else, including comments
+# and formatting, stays in the comparison.
+git_config_stripped() {
+  awk '
+    function flush_branch(   i) {
+      if (in_branch && has_other) {
+        for (i = 1; i <= n; i++) print lines[i]
+      }
+      split("", lines)
+      n = 0
+      in_branch = 0
+      has_other = 0
+    }
+    /^[[:space:]]*\[/ {
+      if (in_branch) flush_branch()
+      if ($0 ~ /^[[:space:]]*\[[[:space:]]*branch([[:space:].]|\])/) {
+        in_branch = 1
+        n = 1
+        lines[1] = $0
+        next
+      }
+      print
+      next
+    }
+    in_branch {
+      if ($0 ~ /^[[:space:]]*(remote|merge)[[:space:]]*=/) next
+      if ($0 ~ /^[[:space:]]*$/) next
+      n++
+      lines[n] = $0
+      has_other = 1
+      next
+    }
+    { print }
+    END { flush_branch() }
+  ' "$1"
+}
+
+# Allowlist of safe keys the owner may add or change between sessions; the
+# next-launch review flags every other key change (plus hooks/), so keys that
+# make git run code are flagged without a hand-kept deny-list that falls
+# behind. Returns 0 when the key is not in the allowlist (flag it), 1 when it
+# is safe.
+git_config_exec_key_match() {
+  case "${1,,}" in
+  branch.* | user.* | extensions.* | pull.* | push.* | fetch.* | gc.* | \
+    maintenance.* | color.* | advice.* | status.* | commit.* | tag.* | \
+    log.* | format.* | rerere.* | transfer.* | index.* | pack.* | \
+    checkout.* | blame.* | notes.* | i18n.* | interactive.* | \
+    remote.*.url | remote.*.pushurl | remote.*.fetch | remote.*.mirror | \
+    remote.*.tagopt | remote.*.prune | remote.*.prunetags | \
+    remote.*.skipdefaultupdate | remote.*.skipfetchall | remote.*.push | \
+    remote.*.gh-resolved | \
+    submodule.*.url | submodule.*.active | submodule.*.branch | \
+    submodule.*.path | \
+    core.bare | core.filemode | core.ignorecase | core.logallrefupdates | \
+    core.repositoryformatversion | core.autocrlf | core.safecrlf | \
+    core.eol | core.quotepath | core.symlinks | core.trustctime | \
+    core.checkstat | core.untrackedcache | core.precomposeunicode | \
+    core.whitespace | core.commentchar | core.abbrev | core.longpaths | \
+    core.fscache | core.bigfilethreshold | \
+    init.defaultbranch | init.defaultobjectformat | init.defaultrefstorage | \
+    diff.algorithm | diff.color* | diff.context | diff.noprefix | \
+    diff.mnemonicprefix | diff.renames | diff.renamelimit | \
+    diff.ignore* | diff.orderfile | diff.statgraphwidth | \
+    merge.conflictstyle | merge.ff | merge.stat | merge.renamelimit)
+    return 1
+    ;;
+  esac
+  return 0
+}
+
+git_config_exec_entries() {
+  local file=$1 entry key val
+  [ -f "$file" ] || return 0
+  while IFS= read -r -d '' entry; do
+    key=${entry%%$'\n'*}
+    val=""
+    if [[ "$entry" == *$'\n'* ]]; then
+      val=${entry#*$'\n'}
+    fi
+    git_config_exec_key_match "$key" || continue
+    printf '%s\t%s\n' "$key" "$(hash_string "$val")"
+  done < <(git config -f "$file" --no-includes --null --list 2>/dev/null)
+}
+
+git_config_value_summary() {
+  local file=$1 key=$2 out
+  if [ ! -f "$file" ] ||
+    ! git config -f "$file" --no-includes --get-all "$key" >/dev/null 2>&1; then
+    printf '<unset>'
+    return 0
+  fi
+  out=$(git config -f "$file" --no-includes --get-all "$key" 2>/dev/null |
+    awk 'BEGIN { ORS = "" } { if (NR > 1) printf " | "; printf "%s", $0 }')
+  printf '%s' "$out"
+}
+
+git_rel_is_config() {
+  case "$1" in
+  config | */config | config.worktree | */config.worktree) return 0 ;;
+  esac
+  return 1
+}
+
+git_rel_is_hooks() {
+  case "$1" in
+  hooks | hooks/* | */hooks | */hooks/*) return 0 ;;
+  esac
+  return 1
+}
+
+git_filter_hooks_paths() {
+  local rel
+  while IFS= read -r rel; do
+    git_rel_is_hooks "$rel" && printf '%s\n' "$rel"
+  done
+}
+
+git_manifest_hooks() {
+  awk -F '\t' '$3 == "hooks" || index($3, "hooks/") == 1 || $3 ~ /\/hooks($|\/)/' "$1"
+}
+
+# Protected git metadata relative to the common dir: config, hooks/,
+# config.worktree, modules/**/{config,hooks}, worktrees/*/config.worktree.
+# Pure filesystem walk (no git calls); never descends into symlinks and
+# prunes a matched hooks dir so its contents are not mistaken for metadata.
+list_git_protected() {
+  local common=$1 name
+  [ -d "$common" ] && [ ! -L "$common" ] || return 0
+  {
+    for name in config hooks config.worktree; do
+      if [ -e "$common/$name" ] || [ -L "$common/$name" ]; then
+        printf '%s\n' "$name"
+      fi
+    done
+    if [ -d "$common/modules" ] && [ ! -L "$common/modules" ]; then
+      ( cd "$common" || exit 0
+        find ./modules -mindepth 2 \( -name hooks -o -name config \) -prune -print 2>/dev/null
+      ) | sed 's#^\./##'
+    fi
+    if [ -d "$common/worktrees" ] && [ ! -L "$common/worktrees" ]; then
+      ( cd "$common" || exit 0
+        find ./worktrees -mindepth 2 -maxdepth 2 -name config.worktree -print 2>/dev/null
+      ) | sed 's#^\./##'
+    fi
+  } | LC_ALL=C sort -u
+}
+
+git_meta_entry() {
+  local base=$1 rel=$2 p mode hash
+  p=$base/$rel
+  if [ -L "$p" ]; then
+    printf 'l\t%s\t%s\t%s\n' "$(file_mode "$p")" "$rel" "$(readlink -- "$p" 2>/dev/null)"
+  elif [ -f "$p" ]; then
+    mode=$(file_mode "$p")
+    case "$rel" in
+    config | */config | config.worktree | */config.worktree)
+      hash=$(git_config_stripped "$p" 2>/dev/null | hash_stream)
+      ;;
+    *)
+      hash=$(hash_file "$p")
+      ;;
+    esac
+    printf 'f\t%s\t%s\t%s\n' "$mode" "$rel" "$hash"
+  elif [ -d "$p" ]; then
+    printf 'd\t%s\t%s\n' "$(file_mode "$p")" "$rel"
+  else
+    printf 'o\t?\t%s\n' "$rel"
+  fi
+}
+
+git_meta_manifest() {
+  local base=$1 rel sub
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    git_meta_entry "$base" "$rel"
+    if [ -d "$base/$rel" ] && [ ! -L "$base/$rel" ]; then
+      while IFS= read -r -d '' sub; do
+        sub=${sub#./}
+        git_meta_entry "$base" "$rel/$sub"
+      done < <(cd "$base/$rel" 2>/dev/null && find . -mindepth 1 -print0 2>/dev/null | LC_ALL=C sort -z)
+    fi
+  done < <(list_git_protected "$base")
+}
+
+git_snap_meta_value() {
+  local key=$1 out=""
+  [ -r "$git_snap_dir/meta" ] || return 0
+  IFS= read -r out < <(awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$git_snap_dir/meta" 2>/dev/null) || out=""
+  printf '%s' "$out"
+}
+
+git_tamper_snapshot() {
+  local snap=$1 common=$2 git_dir=$3 rel dest common_real git_dir_real
+  common_real=$(real_path "$common" 2>/dev/null) || common_real=""
+  git_dir_real=""
+  [ -n "$git_dir" ] && git_dir_real=$(real_path "$git_dir" 2>/dev/null) || git_dir_real=""
+  mkdir -p "$snap/tree" || return 1
+  {
+    printf 'common_path=%s\n' "$common"
+    printf 'common_real=%s\n' "$common_real"
+    printf 'git_dir_path=%s\n' "$git_dir"
+    printf 'git_dir_real=%s\n' "$git_dir_real"
+  } >"$snap/meta" || return 1
+  list_git_protected "$common" >"$snap/paths" || return 1
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    dest=$snap/tree/$rel
+    mkdir -p "$(dirname "$dest")" || return 1
+    cp -aP -- "$common/$rel" "$dest" 2>/dev/null || return 1
+  done <"$snap/paths"
+  git_meta_manifest "$common" >"$snap/manifest" || return 1
+  git_snap_dir=$snap
+  git_snap_common=$common
+  git_snap_manifest=$snap/manifest
+  git_snap_tree=$snap/tree
+  git_tamper_check=1
+}
+
+git_snap_load() {
+  local snap=$1
+  [ -d "$snap" ] && [ -f "$snap/manifest" ] && [ -f "$snap/paths" ] || return 1
+  git_snap_dir=$snap
+  git_snap_manifest=$snap/manifest
+  git_snap_tree=$snap/tree
+  git_tamper_check=1
+}
+
+# Walk/create the parent components of rel under base, refusing any symlinked
+# or non-directory component so restore can never write through a link.
+restore_parent_safe() {
+  local base=$1 rel=$2 parent_rel cur part rp
+  local -a parts
+  parent_rel=${rel%/*}
+  if [ "$parent_rel" = "$rel" ]; then
+    return 0
+  fi
+  cur=$base
+  IFS='/' read -r -a parts <<<"$parent_rel"
+  for part in "${parts[@]}"; do
+    [ -n "$part" ] || continue
+    cur=$cur/$part
+    if [ -L "$cur" ]; then
+      warn "refusing to restore through symlinked parent $cur"
+      return 1
+    fi
+    if [ ! -e "$cur" ]; then
+      mkdir -- "$cur" 2>/dev/null || {
+        warn "cannot create $cur for git metadata restore"
+        return 1
+      }
+    elif [ ! -d "$cur" ]; then
+      warn "refusing to restore through non-directory parent $cur"
+      return 1
+    fi
+  done
+  rp=$(real_path "$cur" 2>/dev/null) || return 1
+  case "$rp/" in
+  "$base/"*) return 0 ;;
+  *)
+    warn "refusing to restore outside git dir: $cur"
+    return 1
+    ;;
+  esac
+}
+
+git_restore_base() {
+  local snap_common_path snap_common_real snap_git_path snap_git_real cur_real
+  snap_common_path=$(git_snap_meta_value common_path)
+  snap_common_real=$(git_snap_meta_value common_real)
+  snap_git_path=$(git_snap_meta_value git_dir_path)
+  snap_git_real=$(git_snap_meta_value git_dir_real)
+  [ -n "$snap_common_real" ] || snap_common_real=$snap_common_path
+  if [ -n "$snap_common_path" ] && [ -n "$snap_common_real" ]; then
+    cur_real=$(real_path "$snap_common_path" 2>/dev/null) || cur_real=""
+    if [ "$cur_real" != "$snap_common_real" ]; then
+      warn "refusing to restore git metadata: $snap_common_path now resolves to ${cur_real:-<missing>} (was $snap_common_real at snapshot time)"
+      return 1
+    fi
+  fi
+  if [ -n "$snap_git_path" ]; then
+    [ -n "$snap_git_real" ] || snap_git_real=$snap_git_path
+    cur_real=$(real_path "$snap_git_path" 2>/dev/null) || cur_real=""
+    if [ "$cur_real" != "$snap_git_real" ]; then
+      warn "refusing to restore git metadata: git dir $snap_git_path now resolves to ${cur_real:-<missing>} (was $snap_git_real at snapshot time)"
+      return 1
+    fi
+  fi
+  [ -n "$snap_common_real" ] && [ -d "$snap_common_real" ] || return 1
+  printf '%s\n' "$snap_common_real"
+}
+
+git_restore_tamper() {
+  local base rel dest
+  [ -n "$git_snap_dir" ] && [ -d "$git_snap_dir" ] || return 1
+  base=$(git_restore_base) || return 1
+
+  # Restore everything that existed at snapshot time. Unlink the destination
+  # first so a symlink planted during the session is replaced, never followed.
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    restore_parent_safe "$base" "$rel" || continue
+    dest=$base/$rel
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      rm -rf -- "$dest" 2>/dev/null || {
+        warn "could not remove $dest"
+        continue
+      }
+    fi
+    if [ -e "$git_snap_tree/$rel" ] || [ -L "$git_snap_tree/$rel" ]; then
+      cp -aP -- "$git_snap_tree/$rel" "$dest" 2>/dev/null ||
+        warn "could not restore $dest"
+    fi
+  done <"$git_snap_dir/paths"
+
+  # Remove protected entries that did not exist at snapshot time (for example
+  # a new modules/x/config or worktrees/y/config.worktree created in-session).
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    grep -qxF -- "$rel" "$git_snap_dir/paths" && continue
+    restore_parent_safe "$base" "$rel" || continue
+    dest=$base/$rel
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      rm -rf -- "$dest" 2>/dev/null || warn "could not remove $dest"
+    fi
+  done < <(list_git_protected "$base")
+}
+
+# Restore only hooks entries and the flagged config keys. Used by the
+# next-launch review, where the owner may have made unrelated edits to the
+# config file that must stay in place.
+git_restore_narrow() {
+  local flags_file=$1 hooks_changed=$2 base rel dest snap_file key v
+  local -a vals
+  [ -n "$git_snap_dir" ] && [ -d "$git_snap_dir" ] || return 1
+  base=$(git_restore_base) || return 1
+  if [ "$hooks_changed" = 1 ]; then
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      grep -qxF -- "$rel" "$git_snap_dir/paths" && continue
+      restore_parent_safe "$base" "$rel" || continue
+      dest=$base/$rel
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        rm -rf -- "$dest" 2>/dev/null || warn "could not remove $dest"
+      fi
+    done < <(list_git_protected "$base" | git_filter_hooks_paths)
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      restore_parent_safe "$base" "$rel" || continue
+      dest=$base/$rel
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        rm -rf -- "$dest" 2>/dev/null || {
+          warn "could not remove $dest"
+          continue
+        }
+      fi
+      if [ -e "$git_snap_tree/$rel" ] || [ -L "$git_snap_tree/$rel" ]; then
+        cp -aP -- "$git_snap_tree/$rel" "$dest" 2>/dev/null ||
+          warn "could not restore $dest"
+      fi
+    done < <(git_filter_hooks_paths <"$git_snap_dir/paths")
+  fi
+  while IFS=$'\t' read -r rel key; do
+    [ -n "$rel" ] && [ -n "$key" ] || continue
+    restore_parent_safe "$base" "$rel" || continue
+    dest=$base/$rel
+    snap_file=$git_snap_tree/$rel
+    if [ -L "$dest" ]; then
+      warn "refusing to restore $rel:$key through symlinked $dest"
+      continue
+    fi
+    [ -f "$dest" ] || continue
+    vals=()
+    if [ -f "$snap_file" ] &&
+      git config -f "$snap_file" --no-includes --get-all "$key" >/dev/null 2>&1; then
+      mapfile -d '' vals < <(git config -f "$snap_file" --no-includes --null --get-all "$key" 2>/dev/null)
+    fi
+    git config -f "$dest" --no-includes --unset-all "$key" >/dev/null 2>&1 || true
+    for v in "${vals[@]}"; do
+      git config -f "$dest" --no-includes --add "$key" "$v" ||
+        warn "could not reset $rel:$key"
+    done
+  done <"$flags_file"
+}
+
+# The next-launch check runs against a freelancing owner's repo: flag only
+# hooks changes and execution-affecting config key additions/changes, never
+# unrelated owner edits like a changed remote URL.
+git_tamper_review_narrow() {
+  local common=$1 tmp_dir rel key snap_file cur_file hooks_changed=0 changed=0 answer
+  [ -n "$git_snap_dir" ] && [ -d "$git_snap_dir" ] || return 0
+  tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-review.XXXXXX") || return 1
+  : >"$tmp_dir/flags"
+  if [ -n "$common" ] && { [ -d "$common" ] || [ -L "$common" ]; }; then
+    list_git_protected "$common" >"$tmp_dir/paths"
+    git_meta_manifest "$common" >"$tmp_dir/manifest"
+  else
+    : >"$tmp_dir/paths"
+    : >"$tmp_dir/manifest"
+  fi
+  git_manifest_hooks "$git_snap_manifest" >"$tmp_dir/hooks_before"
+  git_manifest_hooks "$tmp_dir/manifest" >"$tmp_dir/hooks_after"
+  cmp -s "$tmp_dir/hooks_before" "$tmp_dir/hooks_after" || hooks_changed=1
+  if [ -n "$common" ] && [ -d "$common" ]; then
+    LC_ALL=C sort -u <(cat "$git_snap_dir/paths" "$tmp_dir/paths" 2>/dev/null) >"$tmp_dir/allpaths"
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      git_rel_is_config "$rel" || continue
+      snap_file=$git_snap_tree/$rel
+      cur_file=$common/$rel
+      git_config_exec_entries "$snap_file" | LC_ALL=C sort >"$tmp_dir/snap_entries"
+      git_config_exec_entries "$cur_file" | LC_ALL=C sort >"$tmp_dir/cur_entries"
+      comm -13 "$tmp_dir/snap_entries" "$tmp_dir/cur_entries" 2>/dev/null |
+        cut -f1 | LC_ALL=C sort -u >"$tmp_dir/new_keys"
+      while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        printf '%s\t%s\n' "$rel" "$key" >>"$tmp_dir/flags"
+      done <"$tmp_dir/new_keys"
+    done <"$tmp_dir/allpaths"
+  fi
+  if [ "$hooks_changed" = 1 ] || [ -s "$tmp_dir/flags" ]; then
+    changed=1
+    if [ "$hooks_changed" = 1 ]; then
+      warn "launch repo git hooks changed since the last snapshot ($common):"
+      diff -u --label before --label after "$tmp_dir/hooks_before" "$tmp_dir/hooks_after" >&2 || true
+    fi
+    if [ -s "$tmp_dir/flags" ]; then
+      warn "launch repo git config execution-affecting keys changed since the last snapshot ($common):"
+      while IFS=$'\t' read -r rel key; do
+        [ -n "$rel" ] || continue
+        printf '  %s: %s (was %s, now %s)\n' "$rel" "$key" \
+          "$(git_config_value_summary "$git_snap_tree/$rel" "$key")" \
+          "$(git_config_value_summary "$common/$rel" "$key")" >&2
+      done <"$tmp_dir/flags"
+    fi
+  fi
+  [ "$changed" = 0 ] && {
+    rm -rf -- "$tmp_dir"
+    return 0
+  }
+  if [ -t 0 ]; then
+    printf 'omp-sandbox: Restore the hooks and flagged git config keys from the last snapshot? [Y/n] ' >&2
+    answer=""
+    read -r answer || answer=""
+    case "$answer" in
+    '' | y | Y | yes | YES)
+      if git_restore_narrow "$tmp_dir/flags" "$hooks_changed"; then
+        warn "restored hooks and flagged git config keys"
+      fi
+      ;;
+    *)
+      warn "left the new git hooks/config keys in place; review $common manually"
+      ;;
+    esac
+  else
+    if git_restore_narrow "$tmp_dir/flags" "$hooks_changed"; then
+      warn "non-interactive session; restored hooks and flagged git config keys"
+    fi
+  fi
+  rm -rf -- "$tmp_dir"
+}
+
+git_tamper_review() {
+  local common=${1:-$launch_git_common} scope=${2:-full}
+  local tmp_manifest tmp_paths changed=0 rel answer snap_file cur_file
+  [ -n "$git_snap_dir" ] && [ -d "$git_snap_dir" ] || return 0
+  if [ "$scope" = launch ]; then
+    git_tamper_review_narrow "$common"
+    return $?
+  fi
+  tmp_manifest=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-after.XXXXXX") || return 1
+  tmp_paths=$(mktemp "${TMPDIR:-/tmp}/omp-sandbox-$$-paths.XXXXXX") || {
+    rm -f -- "$tmp_manifest"
+    return 1
+  }
+  if [ -n "$common" ] && { [ -d "$common" ] || [ -L "$common" ]; }; then
+    list_git_protected "$common" >"$tmp_paths"
+    git_meta_manifest "$common" >"$tmp_manifest"
+  else
+    : >"$tmp_paths"
+    : >"$tmp_manifest"
+  fi
+  if ! cmp -s "$git_snap_manifest" "$tmp_manifest"; then
+    changed=1
+    warn "launch repo git metadata changed since the last snapshot ($common):"
+    diff -u --label before --label after "$git_snap_manifest" "$tmp_manifest" >&2 || true
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      snap_file=$git_snap_tree/$rel
+      cur_file=$common/$rel
+      [ -f "$snap_file" ] && [ ! -L "$snap_file" ] || continue
+      [ -n "$common" ] && [ -f "$cur_file" ] && [ ! -L "$cur_file" ] || continue
+      case "$rel" in
+      config | */config | config.worktree | */config.worktree)
+        cmp -s <(git_config_stripped "$snap_file") <(git_config_stripped "$cur_file") && continue
+        ;;
+      *)
+        cmp -s "$snap_file" "$cur_file" && continue
+        ;;
+      esac
+      diff -u --label "before: $rel" --label "after: $rel" "$snap_file" "$cur_file" >&2 || true
+    done < <(LC_ALL=C sort -u <(cat "$git_snap_dir/paths" "$tmp_paths" 2>/dev/null))
+  fi
+  rm -f -- "$tmp_manifest" "$tmp_paths"
+  [ "$changed" = 0 ] && return 0
+  if [ -t 0 ]; then
+    printf 'omp-sandbox: Restore the pre-session git config/hooks? [Y/n] ' >&2
+    answer=""
+    read -r answer || answer=""
+    case "$answer" in
+    '' | y | Y | yes | YES)
+      if git_restore_tamper; then
+        warn "restored pre-session git config/hooks"
+      fi
+      ;;
+    *)
+      warn "left the session's git config/hooks in place; review $common manually"
+      ;;
+    esac
+  else
+    if git_restore_tamper; then
+      warn "non-interactive session; restored pre-session git config/hooks"
+    fi
+  fi
+}
+
+# Persisted baseline lives under ~/.local/state/omp-sandbox/<hash>/baseline,
+# which no mode allows the sandbox to write. At launch a previous baseline is
+# reviewed first (catching a detached process that edited metadata after the
+# last exit), then replaced with a fresh snapshot for this session.
+setup_git_tamper() {
+  local common=$launch_git_common git_dir=$launch_git_dir repo_dir baseline tmp_snap
+  [ -n "$common" ] && [ -d "$common" ] || return 0
+  mkdir -p "$git_snap_base" 2>/dev/null && chmod 700 "$git_snap_base" 2>/dev/null || {
+    warn "cannot create the git tamper snapshot directory $git_snap_base"
+    return 1
+  }
+  repo_dir=$git_snap_base/$(hash_string "$common")
+  mkdir -p "$repo_dir" 2>/dev/null && chmod 700 "$repo_dir" 2>/dev/null || {
+    warn "cannot create the git tamper snapshot directory $repo_dir"
+    return 1
+  }
+  baseline=$repo_dir/baseline
+  if [ -d "$baseline" ]; then
+    if git_snap_load "$baseline"; then
+      git_tamper_review "$common" launch
+    else
+      warn "ignoring unreadable persisted git snapshot $baseline"
+    fi
+    git_tamper_check=0
+    rm -rf -- "$baseline"
+  fi
+  tmp_snap=$repo_dir/.new.$$
+  rm -rf -- "$tmp_snap"
+  mkdir -p "$tmp_snap" 2>/dev/null && chmod 700 "$tmp_snap" 2>/dev/null || {
+    warn "cannot create the git tamper snapshot directory $tmp_snap"
+    return 1
+  }
+  if ! git_tamper_snapshot "$tmp_snap" "$common" "$git_dir"; then
+    warn "cannot snapshot launch repo git metadata"
+    rm -rf -- "$tmp_snap"
+    return 1
+  fi
+  if ! mv -- "$tmp_snap" "$baseline" 2>/dev/null; then
+    warn "cannot persist git tamper snapshot $baseline"
+    rm -rf -- "$tmp_snap"
+    return 1
+  fi
+  git_snap_load "$baseline" || return 1
+  git_tamper_check=1
+}
+
+# After the end-of-session review and the owner's answer (restore or keep),
+# the persisted baseline becomes the post-review state so the next launch
+# compares against what actually remains.
+git_baseline_refresh() {
+  local baseline_dir repo_dir tmp_snap common git_dir
+  [ -n "$git_snap_dir" ] && [ -d "$git_snap_dir" ] || return 0
+  baseline_dir=$git_snap_dir
+  repo_dir=${baseline_dir%/baseline}
+  [ "$repo_dir" != "$baseline_dir" ] || return 0
+  common=$(git_snap_meta_value common_path)
+  git_dir=$(git_snap_meta_value git_dir_path)
+  [ -n "$common" ] || common=$launch_git_common
+  [ -n "$common" ] && [ -d "$common" ] || return 0
+  tmp_snap=$repo_dir/.refresh.$$
+  rm -rf -- "$tmp_snap"
+  mkdir -p "$tmp_snap" 2>/dev/null && chmod 700 "$tmp_snap" 2>/dev/null || {
+    warn "cannot refresh the persisted git snapshot $baseline_dir"
+    return 1
+  }
+  if ! git_tamper_snapshot "$tmp_snap" "$common" "$git_dir"; then
+    warn "cannot refresh the persisted git snapshot $baseline_dir"
+    rm -rf -- "$tmp_snap"
+    return 1
+  fi
+  rm -rf -- "$baseline_dir"
+  if ! mv -- "$tmp_snap" "$baseline_dir" 2>/dev/null; then
+    warn "cannot refresh the persisted git snapshot $baseline_dir"
+    rm -rf -- "$tmp_snap"
+    return 1
+  fi
+  git_snap_load "$baseline_dir" || return 1
+}
+
+# The git dir/common dir of a linked worktree or submodule checkout can lie
+# outside the launch repo; add both to the writable set in every mode so git
+# operations work, with the protected paths below still read-only.
+git_extra_rw_paths=()
+for _gp in "$launch_git_dir" "$launch_git_common"; do
+  [ -n "$_gp" ] || continue
+  [ -d "$_gp" ] || continue
+  if [ -n "$launch_root" ] && path_under "$_gp" "$launch_root"; then
+    continue
+  fi
+  _dup=0
+  for _x in "${git_extra_rw_paths[@]}"; do
+    [ "$_x" = "$_gp" ] && _dup=1 && break
+  done
+  [ "$_dup" = 0 ] && git_extra_rw_paths+=("$_gp")
+done
+
+# Whether the launch path may be writable. Shared by every mode so the table
+# is the only source of refused roots.
+launch_writable_candidate() {
+  [ -n "$launch_path" ] && [ -d "$launch_path" ] || return 1
+  [ "$launch_path" = "$home_dir/Projects" ] && return 1
+  [ "$launch_path" = "$home_dir/go" ] && return 1
+  path_refusal_reason "$launch_path" >/dev/null || return 0
+  return 1
+}
+
+# Git metadata that must stay read-only inside every writable tree, not only
+# the launch repo: a writable root can contain other repos. The hooks dir and
+# config are created if missing so read-only binds have targets (skipped in a
+# PRINT dry run); an empty config file is valid and closes the "create config
+# later" hole.
+git_ro_paths=()
+git_ro_seen=":"
+add_git_ro_root() {
+  local common=$1 rel
+  [ -n "$common" ] && [ -d "$common" ] || return 0
+  case "$git_ro_seen" in *":$common:"*) return 0 ;; esac
+  git_ro_seen+="$common:"
+  if [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
+    mkdir -p "$common/hooks" 2>/dev/null || true
+    [ -e "$common/config" ] ||
+      (umask 077; : >>"$common/config") 2>/dev/null || true
+  fi
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    git_ro_paths+=("$common/$rel")
+  done < <(list_git_protected "$common")
+}
+
+git_entry_common_dir() {
+  local entry=$1 line target g
+  if [ -f "$entry" ] && [ ! -d "$entry" ]; then
+    IFS= read -r line <"$entry" || return 1
+    case "$line" in gitdir:*) target=${line#gitdir:} ;; *) return 1 ;; esac
+    target=${target# }
+    case "$target" in /*) ;; *) target="$(dirname "$entry")/$target" ;; esac
+    g=$(real_path "$target" 2>/dev/null) || return 1
+  else
+    g=$(real_path "$entry" 2>/dev/null) || return 1
+  fi
+  if [ -f "$g/commondir" ]; then
+    IFS= read -r line <"$g/commondir" || line=""
+    case "$line" in
+    /*) g=$line ;;
+    ?*) g="$g/$line" ;;
+    esac
+  fi
+  real_path "$g" 2>/dev/null
+}
+
+add_git_ro_for_root() {
+  local root=$1 entry common
+  [ -d "$root" ] || return 0
+  if [ -f "$root/HEAD" ] && [ -d "$root/objects" ]; then
+    add_git_ro_root "$root"
+  fi
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    common=$(git_entry_common_dir "$entry") || continue
+    add_git_ro_root "$common"
+  done < <(find "$root" -maxdepth 3 -name .git -prune -print 2>/dev/null)
+}
+
+[ -n "$launch_git_common" ] && add_git_ro_root "$launch_git_common"
+if launch_writable_candidate; then
+  add_git_ro_for_root "$launch_path"
+fi
+for _gp in "${git_extra_rw_paths[@]}" "${sandbox_rw_paths[@]}"; do
+  add_git_ro_for_root "$_gp"
+done
+[ "$dots_rw" = 1 ] && add_git_ro_for_root "$dots_dir"
+
+# Review against the previous launch's snapshot and take a fresh baseline.
+if [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
+  setup_git_tamper || exit 1
+fi
+
+# The parts of ~/.omp/agent omp writes at runtime: sessions, caches, memory,
+# isolated worktrees, and sqlite databases (with their -shm/-wal/lock sidecars).
+# config.yml, extensions/, skills/, rules/, mcp.json, hooks and .env stay
+# read-only, so the agent cannot change what every later session loads.
+omp_agent_dir=$home_dir/.omp/agent
+omp_agent_rw_dirs=(
+  sessions cache memories predict blobs custom-session-files
+  terminal-sessions ghidra-projects
+)
+omp_agent_rw_files=(
+  agent.db agent.db-shm agent.db-wal
+  history.db history.db-shm history.db-wal
+  models.db models.db-shm models.db-wal
+  transcripts.db transcripts.db-shm transcripts.db-wal transcripts.db.sync.lock
+  skill-descriptions.db skill-descriptions.db-shm skill-descriptions.db-wal
+  skill-descriptions.db.lock
+  codex-client-version.json last-changelog-version
+  neuralwatt-free-energy-history.json
+)
+if [ -d "$omp_agent_dir" ] && [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
+  for _d in "${omp_agent_rw_dirs[@]}"; do
+    mkdir -p "$omp_agent_dir/$_d" 2>/dev/null || true
+  done
+  for _f in "${omp_agent_rw_files[@]}"; do
+    [ -e "$omp_agent_dir/$_f" ] && continue
+    case "$_f" in
+    *.db | *.db-shm | *.db-wal | *.lock)
+      (umask 077; : >>"$omp_agent_dir/$_f") 2>/dev/null || true
+      ;;
+    esac
+  done
+fi
+
+# Every mode permits the same writable omp/tool state; only the mechanism
+# differs (mount, SBPL rule or Landlock rule). Entries that do not exist are
+# skipped when a mode builds its rules.
+agent_rw_dirs=()
+agent_rw_files=()
+for _d in logs cache debug wt; do
+  agent_rw_dirs+=("$home_dir/.omp/$_d")
+done
+for _d in "${omp_agent_rw_dirs[@]}"; do
+  agent_rw_dirs+=("$omp_agent_dir/$_d")
+done
+agent_rw_dirs+=(
+  "$home_dir/.omp/run/session-owners"
+  "$home_dir/.omp/run/mnemopi"
+  "$home_dir/.omp/run/daemon/modules/mcp"
+  "$home_dir/.config/r3"
+  "$agent_cache_dir"
+  "$agent_state_dir"
+  "$home_dir/.cache/omp"
+  "$home_dir/.cache/codebase-memory-mcp"
+)
+for _f in "${omp_agent_rw_files[@]}"; do
+  agent_rw_files+=("$omp_agent_dir/$_f")
+done
+agent_rw_files+=(
+  "$home_dir/.omp/snapcompact-savings.jsonl"
+  "$home_dir/.omp/models.db"
+  "$home_dir/.omp/models.db-shm"
+  "$home_dir/.omp/models.db-wal"
+)
+[ "$plugins_rw" = 1 ] && agent_rw_dirs+=("$home_dir/.omp/plugins")
+[ "$dots_rw" = 1 ] && agent_rw_dirs+=("$dots_dir")
+
 # Both forges' identities and credentials come from one config file, so read it
 # once here; a missing section leaves that forge's values empty and disables it.
 # One jq call in a fixed column order covers the launch path.
-agent_config=${OMP_AGENT_CONFIG_DIR:-$home_dir/.config/omp-agent}
 agent_ro=/run/omp-agent
 gh_owner=""
 gh_user=""
 gh_email=""
 fj_host=""
-fj_ssh_host=""
 fj_user=""
 fj_email=""
+human_name=""
+human_email=""
 agent_fields=()
 if [ -r "$agent_config/config.json" ] && command -v jq >/dev/null 2>&1; then
   mapfile -t agent_fields < <(jq -r '
     (.github // {}) as $g | (.forgejo // {}) as $f
+    | (.human // {}) as $h
     | ($g.owner // ""), ($g.user // ""), ($g.email // ""),
-      ($f.host // ""), ($f.sshHost // ""), ($f.user // ""), ($f.email // "")
+      ($f.host // ""), ($f.user // ""), ($f.email // ""),
+      ($h.name // ""), ($h.email // "")
   ' "$agent_config/config.json" 2>/dev/null) || agent_fields=()
 fi
 gh_owner=${agent_fields[0]:-}
 gh_user=${agent_fields[1]:-}
 gh_email=${agent_fields[2]:-}
 fj_host=${agent_fields[3]:-}
-fj_ssh_host=${agent_fields[4]:-}
-fj_user=${agent_fields[5]:-}
-fj_email=${agent_fields[6]:-}
+fj_user=${agent_fields[4]:-}
+fj_email=${agent_fields[5]:-}
+human_name=${agent_fields[6]:-}
+human_email=${agent_fields[7]:-}
 
 # GitHub's agent account: the identity, plus its own keyring when one is
 # configured. The account name and email are the commit attribution (the
@@ -346,8 +1464,61 @@ resolve_agent_identity() {
 }
 
 cleanup_paths=()
+cleanup_done=0
 gpg_home=""
+
+# Per-launch restart request file. The session's /sandbox-restart command
+# writes a session path here; the host wrapper reads it after omp exits. It
+# sits under ~/.omp/cache, which every mode permits writable, and cleanup
+# removes it at exit.
+restart_dir=$home_dir/.omp/cache/omp-sandbox
+[ -n "${OMP_SANDBOX_PRINT:-}" ] || mkdir -p "$restart_dir" 2>/dev/null || true
+restart_file=$restart_dir/restart-$$-$RANDOM$RANDOM
+while [ -e "$restart_file" ]; do
+  restart_file=$restart_dir/restart-$$-$RANDOM$RANDOM$RANDOM
+done
+cleanup_paths+=("$restart_file")
+
+# Run the sandbox in its own session/process group and kill that group before
+# reviewing git metadata, so ordinary detached children cannot change it
+# between review and exit. A child that calls setsid escapes the group; the
+# persisted snapshot catches it at the next launch.
+run_sandbox_session() {
+  local rc
+  if command -v setsid >/dev/null 2>&1; then
+    sandbox_session=1
+    setsid "$@" &
+    sandbox_pid=$!
+    wait "$sandbox_pid"
+    rc=$?
+    return "$rc"
+  fi
+  sandbox_session=0
+  "$@"
+}
+
+terminate_sandbox() {
+  [ -n "$sandbox_pid" ] || return 0
+  local pid=$sandbox_pid
+  sandbox_pid=""
+  if [ "$sandbox_session" = 1 ]; then
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    sleep 0.2 2>/dev/null || true
+    kill -KILL -- "-$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+  sandbox_session=0
+}
+
 cleanup() {
+  [ "$cleanup_done" = 1 ] && return 0
+  cleanup_done=1
+  terminate_sandbox
+  if [ "$git_tamper_check" = 1 ]; then
+    git_tamper_check=0
+    git_tamper_review
+    git_baseline_refresh || true
+  fi
   if [ -n "$gpg_home" ] && command -v gpgconf >/dev/null 2>&1; then
     gpgconf --homedir "$gpg_home" --kill all 2>/dev/null || true
   fi
@@ -356,7 +1527,528 @@ cleanup() {
     rm -rf -- "$path"
   done
 }
-trap cleanup EXIT
+
+# A restart session path is accepted only as a regular file whose real path is
+# under omp's sessions dir; the request file is writable by the agent and is
+# not trusted for anything else.
+restart_session_is_valid() {
+  local input=$1 resolved sessions_real
+  [ -n "$input" ] || return 1
+  resolved=$(real_path "$input" 2>/dev/null) || return 1
+  [ -f "$resolved" ] || return 1
+  sessions_real=$(real_path "$omp_agent_dir/sessions" 2>/dev/null) || return 1
+  [ -n "$sessions_real" ] || return 1
+  [ "$resolved" != "$sessions_real" ] || return 1
+  path_under "$resolved" "$sessions_real" || return 1
+  restart_session_real=$resolved
+  return 0
+}
+
+restart_path_is_writable() {
+  local p=$1 root
+  local -a roots=()
+  local IFS=$':'
+  read -r -a roots <<<"${sandbox_writable_value:-}"
+  for root in "${roots[@]}"; do
+    [ -n "$root" ] || continue
+    path_under "$p" "$root" && return 0
+  done
+  return 1
+}
+
+# The session file is agent-writable, so its title and requested directories
+# are untrusted display data. The first line may be the fixed-width title slot
+# followed by the session header, or a legacy header on line one.
+restart_session_info() {
+  local file=$1 line kind n=0 slot_title="" header_title="" dir
+  restart_session_title=""
+  restart_session_dirs=()
+  [ -f "$file" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  while IFS= read -r line && [ "$n" -lt 2 ]; do
+    n=$((n + 1))
+    [ -n "$line" ] || continue
+    kind=$(printf '%s\n' "$line" | jq -r '.type // empty' 2>/dev/null) || kind=""
+    case "$kind" in
+    title)
+      slot_title=$(printf '%s\n' "$line" | jq -r 'if (.title | type) == "string" then .title else empty end' 2>/dev/null) || slot_title=""
+      ;;
+    session)
+      header_title=$(printf '%s\n' "$line" | jq -r 'if (.title | type) == "string" then .title else empty end' 2>/dev/null) || header_title=""
+      while IFS= read -r dir; do
+        [ -n "$dir" ] && restart_session_dirs+=("$dir")
+      done < <(printf '%s\n' "$line" | jq -r '(.additionalDirectories // [])[] | select(type == "string" and length > 0)' 2>/dev/null)
+      ;;
+    esac
+  done <"$file"
+  if [ -n "$slot_title" ]; then
+    restart_session_title=$slot_title
+  elif [ -n "$header_title" ]; then
+    restart_session_title=$header_title
+  fi
+  return 0
+}
+
+# Count git repos inside a candidate root; each one's .git is bound read-only
+# when the root becomes writable. Shell globs stay portable to macOS find.
+restart_count_git_repos() {
+  local p=$1 g n=0
+  for g in "$p/.git" "$p"/*/.git "$p"/*/*/.git "$p"/*/*/*/.git; do
+    [ -e "$g" ] && n=$((n + 1))
+  done
+  printf '%s' "$n"
+}
+
+# Session titles and paths are untrusted text; strip escape bytes and replace
+# non-printable or multibyte bytes so frame widths stay exact. Callers sanitize
+# those before drawing; the panel's own text may use UTF-8 frame glyphs.
+tui_sanitize() {
+  local s=$1
+  local LC_ALL=C
+  s=${s//$'\e'/}
+  s=${s//[^[:print:]]/?}
+  printf '%s' "$s"
+}
+
+tui_trunc_right() {
+  local s=$1 w=$2
+  if [ "${#s}" -le "$w" ]; then
+    printf '%s' "$s"
+  elif [ "$w" -le 3 ]; then
+    printf '%s' "${s:0:$w}"
+  else
+    printf '%s...' "${s:0:$((w - 3))}"
+  fi
+}
+
+tui_trunc_left() {
+  local s w=$2
+  s=$(tui_sanitize "$1")
+  if [ "${#s}" -le "$w" ]; then
+    printf '%s' "$s"
+  elif [ "$w" -le 3 ]; then
+    printf '%s' "${s: -$w}"
+  else
+    printf '...%s' "${s: -$((w - 3))}"
+  fi
+}
+
+tui_shorten_path() {
+  local p=$1 home=$home_dir
+  if [ "$p" = "$home" ]; then
+    printf '~'
+  elif [ -n "$home" ] && [ "${p#"$home"/}" != "$p" ]; then
+    printf '~/%s' "${p#"$home"/}"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+tui_saved_stty=""
+tui_show_cursor=""
+tui_reset_seq=""
+
+tui_restore_tty() {
+  if [ -n "$tui_saved_stty" ]; then
+    stty "$tui_saved_stty" </dev/tty 2>/dev/null || true
+    tui_saved_stty=""
+  fi
+  if [ -n "$tui_show_cursor" ] || [ -n "$tui_reset_seq" ]; then
+    printf '%s%s' "$tui_show_cursor" "$tui_reset_seq" >/dev/tty 2>/dev/null || true
+    tui_show_cursor=""
+  fi
+  return 0
+}
+
+# Keep the caller's flags across a restart, dropping any flag that picks or
+# continues a session so the appended --resume is the only one.
+restart_build_args() {
+  local i=0 n=${#orig_args[@]} a
+  restart_reexec_args=()
+  while [ "$i" -lt "$n" ]; do
+    a=${orig_args[$i]}
+    case "$a" in
+    --resume=* | --restore=* | --session-id=* | --continue=* | -r=*)
+      i=$((i + 1))
+      continue
+      ;;
+    -c | --continue)
+      i=$((i + 1))
+      continue
+      ;;
+    -r | --resume | --restore | --session-id)
+      i=$((i + 1))
+      if [ "$i" -lt "$n" ]; then
+        case "${orig_args[$i]}" in
+        -*) ;;
+        *) i=$((i + 1)) ;;
+        esac
+      fi
+      continue
+      ;;
+    esac
+    restart_reexec_args+=("$a")
+    i=$((i + 1))
+  done
+}
+
+# Confirm the restart on /dev/tty. Returns 0 to resume with tui_checked_paths,
+# 1 when the human declined, 2 when /dev/tty is unusable.
+restart_tui() {
+  local session=$1
+  local -a row_path=() row_kind=() row_note=() row_checked=()
+  local -A seen=()
+  local p rp why rc cnt i n_rows selected=0
+  local -a restart_session_dirs=()
+  local restart_session_title=""
+  tui_checked_paths=()
+
+  restart_session_info "$session"
+  for p in "${restart_session_dirs[@]}"; do
+    [ -n "$p" ] || continue
+    rp=$(real_path "$p" 2>/dev/null) || rp=""
+    if [ -z "$rp" ] || [ ! -e "$rp" ]; then
+      [ -n "${seen[raw:$p]+x}" ] && continue
+      seen[raw:$p]=1
+      row_path+=("$p")
+      row_kind+=(refused)
+      row_note+=("refused: does not exist")
+      row_checked+=(0)
+      continue
+    fi
+    [ -n "${seen[$rp]+x}" ] && continue
+    seen[$rp]=1
+    if restart_path_is_writable "$rp"; then
+      row_path+=("$rp")
+      row_kind+=(writable)
+      row_note+=("already writable")
+      row_checked+=(0)
+      continue
+    fi
+    why=$(path_refusal_reason "$rp")
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      row_path+=("$rp")
+      row_kind+=(refused)
+      row_note+=("refused: ${why:-protected path}")
+      row_checked+=(0)
+      continue
+    fi
+    cnt=$(restart_count_git_repos "$rp")
+    row_path+=("$rp")
+    row_kind+=(select)
+    case "$cnt" in
+    0) row_note+=("no git repos inside") ;;
+    1) row_note+=("1 git repo inside; its hooks and config stay read-only") ;;
+    *) row_note+=("$cnt git repos inside; their hooks and config stay read-only") ;;
+    esac
+    row_checked+=(0)
+  done
+
+  if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+    return 2
+  fi
+  if [ ! -t 3 ]; then
+    exec 3>&-
+    return 2
+  fi
+
+  local prev_int prev_term prev_hup prev_exit
+  prev_int=$(trap -p INT)
+  prev_term=$(trap -p TERM)
+  prev_hup=$(trap -p HUP)
+  prev_exit=$(trap -p EXIT)
+  # Restore from EXIT so a signal mid-draw still restores after bash finishes
+  # unwinding the interrupted command.
+  trap 'tui_restore_tty' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  local no_color=0 utf8=0
+  [ -n "${NO_COLOR:-}" ] && no_color=1
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) utf8=1 ;; esac
+  local esc_reset="" esc_rev="" esc_clear=$'\e[2J\e[H' esc_hide=""
+  local -A sty=()
+  if [ "$no_color" = 0 ]; then
+    esc_reset=$'\e[0m'
+    esc_rev=$'\e[7m'
+    esc_hide=$'\e[?25l'
+    sty=([title]=$'\e[1;36m' [head]=$'\e[1m' [dim]=$'\e[2m' [ok]=$'\e[32m' [bad]=$'\e[31m')
+  fi
+  local b_h=- b_v='|' b_tl=+ b_tr=+ b_bl=+ b_br=+ k_move="j/k" k_dot=","
+  if [ "$utf8" = 1 ]; then
+    b_h=─ b_v=│ b_tl=╭ b_tr=╮ b_bl=╰ b_br=╯ k_move="↑/↓" k_dot=" ·"
+  fi
+  tui_reset_seq=$esc_reset
+  tui_show_cursor=$'\e[?25h'
+  tui_saved_stty=$(stty -g <&3 2>/dev/null) || tui_saved_stty=""
+  stty -echo -icanon min 1 time 0 <&3 2>/dev/null || true
+  printf '%s%s' "$esc_hide" "$esc_clear" >&3
+
+  local cols lines
+  cols=$(tput cols <&3 2>/dev/null) || cols=""
+  case "$cols" in '' | *[!0-9]*) cols=${COLUMNS:-80} ;; esac
+  lines=$(tput lines <&3 2>/dev/null) || lines=""
+  case "$lines" in '' | *[!0-9]*) lines=${LINES:-24} ;; esac
+  [ "$cols" -lt 8 ] && cols=8
+  [ "$lines" -lt 6 ] && lines=6
+
+  n_rows=${#row_path[@]}
+  if [ "$n_rows" -gt 0 ]; then
+    for ((i = 0; i < n_rows; i++)); do
+      if [ "${row_kind[$i]}" = select ]; then
+        selected=$i
+        break
+      fi
+    done
+  fi
+
+  tui_draw() {
+    local inner=$((cols - 4)) dashes pad disp k pdisp avail
+    local title spath sel_raw=-1
+    local -a raw=() style=()
+    tui_line() { raw+=("$1"); style+=("${2:-}"); }
+    title=$(tui_sanitize "${restart_session_title:-${session##*/}}")
+    spath=$(tui_sanitize "$(tui_shorten_path "$session")")
+    tui_line "omp sandbox: restart requested" title
+    tui_line ""
+    tui_line "Session  $title" head
+    tui_line "         $spath" dim
+    tui_line ""
+    tui_line "omp has exited. Resume starts it again on this session."
+    tui_line "Subagents, background jobs and any /collab room have ended." dim
+    tui_line ""
+    tui_line "Make these directories writable?" head
+    local -a foot=("$k_move move$k_dot space toggle$k_dot a all" "enter resume$k_dot q or esc quit without resuming")
+    if [ "$n_rows" -eq 0 ]; then
+      tui_line "  (none requested)" dim
+    else
+      local vis start end
+      vis=$(((lines - 3 - ${#raw[@]} - ${#foot[@]}) / 2))
+      [ "$vis" -lt 1 ] && vis=1
+      start=0
+      if [ "$n_rows" -gt "$vis" ]; then
+        start=$((selected - vis / 2))
+        [ "$start" -lt 0 ] && start=0
+        [ "$start" -gt $((n_rows - vis)) ] && start=$((n_rows - vis))
+      fi
+      end=$((start + vis))
+      [ "$end" -gt "$n_rows" ] && end=$n_rows
+      local mark box kind rstyle
+      for ((i = start; i < end; i++)); do
+        mark=" "
+        [ "$i" -eq "$selected" ] && mark=">"
+        kind=${row_kind[$i]}
+        case "$kind" in
+        select)
+          box="[ ]" rstyle=""
+          [ "${row_checked[$i]}" = 1 ] && box="[x]" rstyle=ok
+          ;;
+        writable) box="[-]" rstyle=dim ;;
+        *) box="[!]" rstyle=bad ;;
+        esac
+        [ "$i" -eq "$selected" ] && sel_raw=${#raw[@]}
+        avail=$((inner - 6))
+        [ "$avail" -lt 4 ] && avail=4
+        pdisp=$(tui_trunc_left "$(tui_shorten_path "${row_path[$i]}")" "$avail")
+        tui_line "$mark $box $pdisp" "$rstyle"
+        tui_line "      ${row_note[$i]}" dim
+      done
+      { [ "$start" -gt 0 ] || [ "$end" -lt "$n_rows" ]; } && tui_line "  ($((start + 1))-$end of $n_rows)" dim
+    fi
+    tui_line ""
+    for k in "${foot[@]}"; do tui_line "$k" dim; done
+    printf -v dashes '%*s' $((cols - 2)) ''
+    dashes=${dashes// /$b_h}
+    printf '%s' "$esc_clear" >&3
+    printf '%s%s%s\n' "$b_tl" "$dashes" "$b_tr" >&3
+    for ((k = 0; k < ${#raw[@]}; k++)); do
+      disp=$(tui_trunc_right "${raw[$k]}" "$inner")
+      printf -v pad '%*s' $((inner - ${#disp})) ''
+      if [ "$k" -eq "$sel_raw" ] && [ "$no_color" = 0 ]; then
+        printf '%s %s%s%s%s %s\n' "$b_v" "$esc_rev" "$disp" "$pad" "$esc_reset" "$b_v" >&3
+      else
+        printf '%s %s%s%s%s %s\n' "$b_v" "${sty[${style[$k]:-none}]:-}" "$disp" "$pad" "$esc_reset" "$b_v" >&3
+      fi
+    done
+    printf '%s%s%s\n' "$b_bl" "$dashes" "$b_br" >&3
+  }
+  local short_session
+  short_session=$(tui_shorten_path "$session")
+
+  local key rest action resume=1
+  while :; do
+    tui_draw
+    key=""
+    IFS= read -rsn1 -d '' key <&3 || key=""
+    action=""
+    if [ "$key" = $'\e' ]; then
+      rest=""
+      IFS= read -rsn2 -t 0.05 -d '' rest <&3 || rest=""
+      case "$rest" in
+      '[A' | 'OA') action=up ;;
+      '[B' | 'OB') action=down ;;
+      '') action=quit ;;
+      *) action=other ;;
+      esac
+    else
+      case "$key" in
+      $'\r' | $'\n') action=enter ;;
+      ' ') action=space ;;
+      k | K) action=up ;;
+      j | J) action=down ;;
+      a | A) action=all ;;
+      q | Q) action=quit ;;
+      '') action=quit ;;
+      *) action=other ;;
+      esac
+    fi
+    case "$action" in
+    up)
+      if [ "$n_rows" -gt 0 ] && [ "$selected" -gt 0 ]; then
+        selected=$((selected - 1))
+      fi
+      ;;
+    down)
+      if [ "$n_rows" -gt 0 ] && [ "$selected" -lt $((n_rows - 1)) ]; then
+        selected=$((selected + 1))
+      fi
+      ;;
+    space)
+      if [ "$n_rows" -gt 0 ] && [ "${row_kind[$selected]}" = select ]; then
+        if [ "${row_checked[$selected]}" = 1 ]; then
+          row_checked[$selected]=0
+        else
+          row_checked[$selected]=1
+        fi
+      fi
+      ;;
+    all)
+      local any_unchecked=0
+      for ((i = 0; i < n_rows; i++)); do
+        if [ "${row_kind[$i]}" = select ] && [ "${row_checked[$i]}" = 0 ]; then
+          any_unchecked=1
+          break
+        fi
+      done
+      for ((i = 0; i < n_rows; i++)); do
+        if [ "${row_kind[$i]}" = select ]; then
+          row_checked[$i]=$any_unchecked
+        fi
+      done
+      ;;
+    quit)
+      resume=0
+      break
+      ;;
+    enter)
+      local selectable=0 checked=0
+      tui_checked_paths=()
+      for ((i = 0; i < n_rows; i++)); do
+        if [ "${row_kind[$i]}" = select ]; then
+          selectable=1
+          if [ "${row_checked[$i]}" = 1 ]; then
+            checked=1
+            tui_checked_paths+=("${row_path[$i]}")
+          fi
+        fi
+      done
+      # Nothing checked with paths on offer means the user declined to widen
+      # access; with nothing selectable, enter is the confirmation itself.
+      if [ "$checked" = 1 ] || [ "$selectable" = 0 ]; then
+        resume=1
+      else
+        resume=0
+      fi
+      break
+      ;;
+    esac
+  done
+
+  tui_restore_tty
+  if [ "$resume" = 1 ]; then
+    if [ "${#tui_checked_paths[@]}" -gt 0 ]; then
+      local joined
+      joined=$(IFS=:; printf '%s' "${tui_checked_paths[*]}")
+      printf 'omp sandbox: resuming; new writable: %s\n' "$joined" >&3
+    else
+      printf 'omp sandbox: resuming; no new writable paths\n' >&3
+    fi
+  else
+    printf 'omp sandbox: not resuming; to resume later: omp --resume %s\n' "$short_session" >&3
+  fi
+  exec 3>&-
+  trap - EXIT INT TERM HUP
+  [ -n "$prev_exit" ] && eval "$prev_exit"
+  [ -n "$prev_int" ] && eval "$prev_int"
+  [ -n "$prev_term" ] && eval "$prev_term"
+  [ -n "$prev_hup" ] && eval "$prev_hup"
+  [ "$resume" = 1 ] && return 0
+  return 1
+}
+
+# Run the post-session work once, then honour a restart request by re-execing
+# this script with --resume. Only OMP_SANDBOX_RW changes; the rest of the
+# caller's environment and arguments are restored from the pre-launch snapshot.
+finish() {
+  local rc=$?
+  local session_arg="" restart_session="" restart_ok=0
+  trap - EXIT INT TERM HUP
+  if [ -n "${restart_file:-}" ]; then
+    if [ -L "$restart_file" ] || [ ! -f "$restart_file" ] || [ ! -O "$restart_file" ]; then
+      [ -e "$restart_file" ] || [ -L "$restart_file" ] &&
+        warn "ignoring restart request: request file is not a regular file owned by you"
+    elif [ -s "$restart_file" ]; then
+      session_arg=""
+      IFS= read -r -n 4096 session_arg <"$restart_file" || true
+      session_arg=${session_arg%$'\r'}
+      if restart_session_is_valid "$session_arg"; then
+        restart_session=$restart_session_real
+        restart_ok=1
+      else
+        warn "ignoring restart request: not a session file under $omp_agent_dir/sessions"
+      fi
+    fi
+  fi
+  cleanup
+  if [ "$restart_ok" = 1 ]; then
+    local tui_rc=0
+    restart_tui "$restart_session" || tui_rc=$?
+    if [ "$tui_rc" -eq 0 ]; then
+      local new_rw=${OMP_SANDBOX_RW:-} p
+      for p in "${tui_checked_paths[@]}"; do
+        [ -n "$p" ] || continue
+        if [ -n "$new_rw" ]; then
+          new_rw="$new_rw:$p"
+        else
+          new_rw=$p
+        fi
+      done
+      local -a reexec_env=(env -i)
+      local env_name saw_rw=0
+      for env_name in "${orig_env_names[@]}"; do
+        if [ "$env_name" = OMP_SANDBOX_RW ]; then
+          saw_rw=1
+          if [ -n "$new_rw" ]; then
+            reexec_env+=("OMP_SANDBOX_RW=$new_rw")
+            continue
+          fi
+        fi
+        reexec_env+=("$env_name=${orig_env_values[$env_name]}")
+      done
+      if [ "$saw_rw" = 0 ] && [ -n "$new_rw" ]; then
+        reexec_env+=("OMP_SANDBOX_RW=$new_rw")
+      fi
+      restart_build_args
+      exec "${reexec_env[@]}" "$script_path" "${restart_reexec_args[@]}" --resume "$restart_session"
+    elif [ "$tui_rc" -eq 2 ]; then
+      warn "no usable tty; not resuming. To resume later: omp --resume $(tui_shorten_path "$restart_session")"
+    fi
+  fi
+  exit "$rc"
+}
+trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
@@ -454,28 +2146,30 @@ chmod 700 "$gpg_home"
 
 gh_key=""
 fj_key=""
-if [ -r "$agent_config/config.json" ]; then
-  gh_key=$(load_signing_key "$gh_gnupg" "$gh_asc") || {
-    warn "cannot copy the agent GPG keyring"
-    exit 1
-  }
-  if [ -z "$gh_key" ]; then
-    warn "no GitHub signing key at $gh_gnupg or $gh_asc; GitHub commits stay unsigned"
+if [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
+  if [ -r "$agent_config/config.json" ]; then
+    gh_key=$(load_signing_key "$gh_gnupg" "$gh_asc") || {
+      warn "cannot copy the agent GPG keyring"
+      exit 1
+    }
+    if [ -z "$gh_key" ]; then
+      warn "no GitHub signing key at $gh_gnupg or $gh_asc; GitHub commits stay unsigned"
+    fi
+    fj_key=$(load_signing_key "$fj_gnupg" "$fj_asc") || {
+      warn "cannot copy the agent GPG keyring"
+      exit 1
+    }
+    if [ -n "$fj_user" ] && [ -n "$fj_host" ] && [ -z "$fj_key" ]; then
+      warn "no Forgejo signing key at $fj_gnupg or $fj_asc; Forgejo commits stay unsigned"
+    fi
+  else
+    warn "no agent config at $agent_config/config.json; commits use $gh_user <$gh_email> with signing off"
   fi
-  fj_key=$(load_signing_key "$fj_gnupg" "$fj_asc") || {
-    warn "cannot copy the agent GPG keyring"
-    exit 1
-  }
-  if [ -n "$fj_user" ] && [ -n "$fj_host" ] && [ -z "$fj_key" ]; then
-    warn "no Forgejo signing key at $fj_gnupg or $fj_asc; Forgejo commits stay unsigned"
-  fi
-else
-  warn "no agent config at $agent_config/config.json; commits use $gh_user <$gh_email> with signing off"
 fi
 
 devcontainer=0
 seatbelt=0
-if [ "${DEVCONTAINER:-}" = "true" ]; then
+if [ "$dots_mode" = "devcontainer" ]; then
   devcontainer=1
 elif [ "$os" = "Darwin" ]; then
   seatbelt=1
@@ -528,10 +2222,12 @@ wiring_args=(
 [ "$env_only" = 1 ] || wiring_args+=(--gpg-program /run/omp-sandbox-bin/gpg-omp-agent)
 if [ -n "$fj_user" ] && [ -n "$fj_host" ]; then
   wiring_args+=(--forgejo-host "$fj_host" --forgejo-user "$fj_user")
-  [ -n "$fj_ssh_host" ] && wiring_args+=(--forgejo-ssh-host "$fj_ssh_host")
   [ -n "$fj_email" ] && wiring_args+=(--forgejo-email "$fj_email")
   [ -n "$fj_key" ] && wiring_args+=(--forgejo-key "$fj_key")
   [ -n "$fj_ssh_key" ] && wiring_args+=(--forgejo-ssh-key "$visible_git/forgejo-ssh-key")
+fi
+if [ -n "$human_name" ] && [ -n "$human_email" ]; then
+  wiring_args+=(--human-name "$human_name" --human-email "$human_email")
 fi
 "$(dirname "$script_path")/agent-git-wiring" "${wiring_args[@]}" || {
   warn "cannot generate the agent git wiring"
@@ -635,10 +2331,26 @@ if [ "$env_only" = 1 ]; then
   # Human credentials and overrides must not leak into the agent process tree.
   unset SSH_AUTH_SOCK GPG_AGENT_INFO SSH_AGENT_PID \
     GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  if [ "$devcontainer" = 1 ]; then
+    unset GIT_ASKPASS \
+      CODER_AGENT_TOKEN CODER_AGENT_URL CODER_SESSION_TOKEN CODER_URL
+    for var in "${!VSCODE_GIT_ASKPASS_@}"; do
+      unset "$var"
+    done
+  fi
   for var in "${!GIT_@}"; do
     case "$var" in
-    GIT_CONFIG_* | GIT_AUTHOR_* | GIT_COMMITTER_* | GIT_SSH_COMMAND)
+    GIT_CONFIG_* | GIT_AUTHOR_* | GIT_COMMITTER_*)
       unset "$var"
+      ;;
+    GIT_SSH_COMMAND)
+      if [ "$devcontainer" = 1 ]; then
+        case "${!var:-}" in
+        *coder*gitssh*) unset "$var" ;;
+        esac
+      else
+        unset "$var"
+      fi
       ;;
     esac
   done
@@ -652,10 +2364,257 @@ if [ "$env_only" = 1 ]; then
     fi
   fi
   [ -d "$agent_config" ] && export OMP_AGENT_CONFIG_DIR="$agent_config"
+  # Point omp at an unwritable daemon dir so it skips the host daemon and
+  # cannot start a lingering sandbox daemon.
+  export OMP_DAEMON_DIR="/var/empty/omp-sandbox"
+  unset OMP_DAEMON_TCP OMP_DAEMON_RESUME
+
+  if [ "$devcontainer" = 1 ]; then
+    setpriv_bin=$(command -v setpriv 2>/dev/null) || setpriv_bin=""
+    landlock_write_rights=write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate
+    landlock_args=(--landlock-access fs)
+    landlock_rule() {
+      landlock_args+=(--landlock-rule "path-beneath:$1:$2")
+    }
+    # Landlock can only add rights, so read access on / would expose the host
+    # daemon token in ~/.omp/run/daemon. Listing stays tree-wide (names only);
+    # file reads and execute are granted per entry down to ~/.omp/run, skipping
+    # the daemon dirs. Entries created later in those ancestor dirs stay
+    # unreadable until the next launch.
+    landlock_rule read-dir /
+    landlock_hidden=()
+    for _p in "$home_dir/.omp/run/daemon" "$home_dir/.omp/run/daemons"; do
+      _p=$(realpath -m -- "$_p")
+      landlock_hidden+=("$_p")
+    done
+    landlock_read_tree() {
+      local dir=$1 e h descend
+      local -a entries
+      local restore
+      restore=$(shopt -p nullglob dotglob)
+      shopt -s nullglob dotglob
+      entries=("${dir%/}"/*)
+      eval "$restore"
+      for e in "${entries[@]}"; do
+        [ -e "$e" ] || continue
+        descend=grant
+        for h in "${landlock_hidden[@]}"; do
+          if [ "$e" = "$h" ]; then
+            descend=skip
+            break
+          fi
+          case "$h" in "$e"/*) [ -d "$e" ] && [ ! -L "$e" ] && descend=walk ;; esac
+        done
+        case "$descend" in
+        grant) landlock_rule read-file,execute "$e" ;;
+        walk) landlock_read_tree "$e" ;;
+        esac
+      done
+    }
+    landlock_read_tree /
+    landlock_rule "$landlock_write_rights,ioctl-dev" /dev
+    landlock_rule "$landlock_write_rights" /tmp
+
+    landlock_launch_rw=0
+    if launch_writable_candidate; then
+      landlock_launch_rw=1
+    fi
+
+    sandbox_writable_value=$(sandbox_writable_value_for "$landlock_launch_rw")
+
+    landlock_writable=()
+    [ "$landlock_launch_rw" = 1 ] && landlock_writable+=("$launch_path")
+    for _p in "${git_extra_rw_paths[@]}" "${sandbox_rw_paths[@]}" \
+      "${agent_rw_dirs[@]}" "${agent_rw_files[@]}"; do
+      [ -e "$_p" ] && landlock_writable+=("$_p")
+    done
+    for _p in "${landlock_writable[@]}"; do
+      # Never let a writable rule contain the persisted snapshot tree; Landlock
+      # can only add rights, so the whole ancestor rule has to be dropped.
+      if path_under "$git_snap_base" "$_p"; then
+        continue
+      fi
+      if [ -d "$_p" ]; then
+        landlock_rule "$landlock_write_rights,read-file,execute" "$_p"
+      elif [ -f "$_p" ]; then
+        landlock_rule write-file,truncate "$_p"
+      fi
+    done
+
+    if [ -n "${OMP_SANDBOX_PRINT:-}" ]; then
+      printf 'setpriv'
+      printf ' %q' "${landlock_args[@]}" --
+      printf '\n'
+      exit 0
+    fi
+
+    landlock_enabled=1
+    if [ "${OMP_SANDBOX_NO_LANDLOCK:-}" = 1 ]; then
+      landlock_enabled=0
+      warn "OMP_SANDBOX_NO_LANDLOCK=1: running omp in the devcontainer without Landlock (unrestricted filesystem access)"
+    else
+      if [ -z "$setpriv_bin" ] || [ ! -x "$setpriv_bin" ]; then
+        warn "setpriv with Landlock support is required in a devcontainer but setpriv was not found"
+        warn "install util-linux >= 2.40, or set OMP_SANDBOX_NO_LANDLOCK=1 to run omp unrestricted"
+        exit 126
+      fi
+      if ! "$setpriv_bin" "${landlock_args[@]}" -- /bin/true; then
+        warn "the devcontainer Landlock ruleset could not be applied (setpriv/kernel Landlock refused)"
+        warn "refusing to run omp without the Landlock sandbox; set OMP_SANDBOX_NO_LANDLOCK=1 to run omp unrestricted"
+        exit 125
+      fi
+    fi
+
+    if [ "$landlock_enabled" = 1 ]; then
+      export OMP_SANDBOX=landlock
+      export OMP_SANDBOX_WRITABLE="$sandbox_writable_value"
+      export OMP_SANDBOX_RESTART_FILE="$restart_file"
+    else
+      unset OMP_SANDBOX OMP_SANDBOX_WRITABLE OMP_SANDBOX_RESTART_FILE
+    fi
+
+    perl_bin=$(command -v perl 2>/dev/null) || perl_bin=""
+    subreaper_code=''
+    if [ -n "$perl_bin" ] && [ -x "$perl_bin" ]; then
+      subreaper_code=$(cat <<'PERL'
+use strict;
+use warnings;
+no warnings 'exec';
+use POSIX ();
+my $prctl;
+if (eval { require 'syscall.ph'; 1 }) {
+  $prctl = eval { &{'SYS_prctl'}() };
+}
+if (!defined $prctl) {
+  my $arch = (POSIX::uname())[4];
+  if ($arch eq 'x86_64') { $prctl = 157; }
+  elsif ($arch eq 'aarch64' || $arch eq 'arm64') { $prctl = 167; }
+}
+if (defined $prctl) {
+  eval { syscall($prctl, 36, 1, 0, 0, 0); };
+}
+my @cmd = @ARGV;
+if (!@cmd) {
+  print STDERR "omp-sandbox: subreaper wrapper: no command\n";
+  exit 125;
+}
+my $child = fork();
+if (!defined $child) {
+  print STDERR "omp-sandbox: subreaper wrapper: fork failed: $!\n";
+  exit 125;
+}
+if ($child == 0) {
+  exec { $cmd[0] } @cmd;
+  print STDERR "omp-sandbox: subreaper wrapper: exec $cmd[0] failed: $!\n";
+  POSIX::_exit(127);
+}
+my $main = $child;
+for my $sig (qw(INT TERM HUP)) {
+  $SIG{$sig} = sub { kill $sig, $main if $main; };
+}
+my $status = 0;
+while (1) {
+  my $r = waitpid($main, 0);
+  if ($r == $main) { $status = $?; last; }
+  if ($r == -1) {
+    last if $! != POSIX::EINTR();
+    next;
+  }
+}
+$main = 0;
+sub descend {
+  my ($root) = @_;
+  my (@all, %seen, @stack);
+  @stack = ($root);
+  while (@stack) {
+    my $p = pop @stack;
+    next if $seen{$p}++;
+    opendir(my $dh, "/proc/$p/task") or next;
+    for my $tid (readdir $dh) {
+      next if $tid eq '.' || $tid eq '..';
+      open(my $fh, '<', "/proc/$p/task/$tid/children") or next;
+      my $c = do { local $/; <$fh> };
+      close $fh;
+      next unless defined $c;
+      for my $cp (split /\s+/, $c) {
+        next unless $cp =~ /^\d+$/;
+        next if $seen{$cp};
+        push @all, $cp;
+        push @stack, $cp;
+      }
+    }
+    closedir $dh;
+  }
+  return @all;
+}
+sub reap_nonblock {
+  while (1) {
+    my $r = waitpid(-1, POSIX::WNOHANG());
+    last if $r <= 0;
+  }
+}
+reap_nonblock();
+my @live = descend($$);
+if (@live) {
+  kill 'TERM', @live;
+  my $waited = 0;
+  while ($waited < 1.0) {
+    select(undef, undef, undef, 0.05);
+    $waited += 0.05;
+    reap_nonblock();
+    my @rem = descend($$);
+    last unless @rem;
+  }
+  reap_nonblock();
+  my @left = descend($$);
+  if (@left) {
+    kill 'KILL', @left;
+    for (1 .. 200) {
+      select(undef, undef, undef, 0.01);
+      reap_nonblock();
+      my @still = descend($$);
+      last unless @still;
+      kill 'KILL', @still;
+    }
+  }
+  reap_nonblock();
+}
+if ($status & 127) {
+  exit(128 + ($status & 127));
+}
+exit($status >> 8);
+PERL
+)
+    fi
+    run_devcontainer_session() {
+      if [ -n "$subreaper_code" ]; then
+        run_sandbox_session "$perl_bin" -e "$subreaper_code" -- "$@"
+      else
+        run_sandbox_session "$@"
+      fi
+    }
+    if [ -z "$subreaper_code" ]; then
+      warn "perl not found; detached processes (setsid) can outlive the devcontainer session"
+    fi
+    if [ "$landlock_enabled" = 1 ]; then
+      if [ -n "${OMP_SANDBOX_EXEC:-}" ]; then
+        run_devcontainer_session "$setpriv_bin" "${landlock_args[@]}" -- bash -c "$OMP_SANDBOX_EXEC"
+        exit $?
+      fi
+      run_devcontainer_session "$setpriv_bin" "${landlock_args[@]}" -- "$real_omp" "$@"
+      exit $?
+    fi
+    if [ -n "${OMP_SANDBOX_EXEC:-}" ]; then
+      run_devcontainer_session bash -c "$OMP_SANDBOX_EXEC"
+      exit $?
+    fi
+    run_devcontainer_session "$real_omp" "$@"
+    exit $?
+  fi
 
   if [ "$seatbelt" = 1 ]; then
     sandbox_exec=/usr/bin/sandbox-exec
-    if [ ! -x "$sandbox_exec" ]; then
+    if [ ! -x "$sandbox_exec" ] && [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
       warn "sandbox-exec is required for macOS Seatbelt but was not found/executable ($sandbox_exec)"
       warn "refusing to run omp unsandboxed; set OMP_NO_SANDBOX=1 to run it directly"
       exit 126
@@ -671,8 +2630,6 @@ if [ "$env_only" = 1 ]; then
       ANTHROPIC_OAUTH_TOKEN=$(/usr/bin/security find-generic-password -s anthropic-oauth-token -w 2>/dev/null) || ANTHROPIC_OAUTH_TOKEN=""
       [ -n "$ANTHROPIC_OAUTH_TOKEN" ] && export ANTHROPIC_OAUTH_TOKEN
     fi
-
-    export OMP_SANDBOX=1
 
     # Same config overlay as the Linux sandbox: no in-process auto-update and
     # no shared MCP daemon.
@@ -693,12 +2650,7 @@ if [ "$env_only" = 1 ]; then
     chmod 700 "$seatbelt_tmp"
     export TMPDIR="$seatbelt_tmp"
     export CLANG_MODULE_CACHE_PATH="$seatbelt_tmp/clang-module-cache"
-    # The host daemon socket and token are denied. Point omp at an unwritable
-    # daemon dir so its session-lease client skips the host daemon, its daemon
-    # startup fails without spawning a lingering sandbox daemon, and inherited
-    # host daemon overrides cannot reconnect.
-    export OMP_DAEMON_DIR="/var/empty/omp-sandbox"
-    unset OMP_DAEMON_TCP OMP_DAEMON_RESUME
+    # The host daemon socket and token are also denied in the SBPL rules below.
 
     # SBPL string literal. Seatbelt matches realpaths (/tmp is /private/tmp),
     # so canonicalise; a not-yet-created leaf keeps its canonical parent.
@@ -757,53 +2709,27 @@ if [ "$env_only" = 1 ]; then
 
     resolve_cached "$home_dir"
     home_real=${path_resolved:-$home_dir}
-    human_gpg=$(env -u GNUPGHOME gpgconf --list-dirs homedir 2>/dev/null) || human_gpg=""
-    [ -n "$human_gpg" ] || human_gpg="$home_dir/.gnupg"
-    resolve_cached "$human_gpg"
-    human_gpg=${path_resolved:-$home_real/.gnupg}
 
-    # Secret paths: denied after the read allowlist so they win inside it, and
-    # refused as a cwd below. agent_config is readable (the agent's own creds)
-    # but never writable.
-    sb_secrets=(
-      "$dots_dir/.config/gh"
-      "$home_dir/.config/gh"
-      "$home_dir/.config/git-bot-identity"
-      "$home_dir/.ssh"
-      "$home_dir/.gnupg"
-      "$home_dir/.cc-safety-net"
-      "$home_dir/.local/share/forgejo-cli"
-      "$home_dir/.local/share/keyrings"
-      "$home_dir/Library/Keychains"
-      "$human_gpg"
-    )
+    # Secret paths come from the shared table: denied after the read allowlist
+    # so they win inside it, and refused as a cwd via the launch check.
+    sb_secrets=()
+    while IFS='|' read -r _reason _path; do
+      [ "$_reason" = "holds secrets" ] && [ -n "$_path" ] && sb_secrets+=("$_path")
+    done < <(protected_roots_table)
 
-    # cwd handling mirrors the Linux mode: the same tree rules, with macOS
-    # system roots (/private, /Users, /private/var/folders) refused as well.
-    cwd_bind=1
-    [ -d "$PWD" ] || cwd_bind=0
+    # The launch repo (git toplevel or cwd) is writable; ~/Projects and the
+    # other project/toolchain trees stay read-only. Same tree rules as Linux.
     resolve_cached "$PWD"
     pwd_real=${path_resolved:-$PWD}
-    case "$pwd_real" in
-    "$home_real" | "$home_dir" | / | /Users | /private | /private/tmp | /private/var | \
-      /private/var/folders/* | /tmp | /run | /dev | /proc | /sys | /usr | /etc | /opt)
-      cwd_bind=0
-      ;;
-    esac
-    for secret in "${sb_secrets[@]}" "$agent_config" "$home_dir/.local"; do
-      [ -n "$secret" ] || continue
-      if [ -e "$secret" ]; then
-        resolve_cached "$secret"
-        s_real=$path_resolved
-      else
-        s_real=""
-      fi
-      for s in "$secret" "$s_real"; do
-        [ -n "$s" ] || continue
-        case "$pwd_real" in "$s" | "$s/"*) cwd_bind=0 ;; esac
-        case "$s/" in "$pwd_real/"*) cwd_bind=0 ;; esac
-      done
-    done
+    launch_rw=0
+    if launch_writable_candidate; then
+      launch_rw=1
+    fi
+
+    sandbox_writable_value=$(sandbox_writable_value_for "$launch_rw")
+    export OMP_SANDBOX=seatbelt
+    export OMP_SANDBOX_WRITABLE="$sandbox_writable_value"
+    export OMP_SANDBOX_RESTART_FILE="$restart_file"
 
     sb_library_caches=(
       "$home_dir/Library/Caches/uv" "$home_dir/Library/Caches/pip"
@@ -817,14 +2743,6 @@ if [ "$env_only" = 1 ]; then
       "$home_dir/.local" "$home_dir/.config/r3" "$home_dir/.oh-my-zsh"
       "$home_dir/.agents" "$home_dir/.diagram-design" "${sb_library_caches[@]}"
     )
-    cwd_mounted=0
-    for root in "${sb_roots[@]}"; do
-      [ -e "$root" ] || continue
-      resolve_cached "$root"
-      r_real=$path_resolved
-      [ -n "$r_real" ] || continue
-      case "$pwd_real/" in "$r_real/"*) cwd_mounted=1; break ;; esac
-    done
 
     # Order matters: SBPL uses the last matching rule, so read/write denies come
     # before their allows, and the secret denies come after those allows.
@@ -840,10 +2758,11 @@ if [ "$env_only" = 1 ]; then
       sbpl_quote "$p"
       add_rule '(allow file-read-data (subpath %s))' "$sbpl_lit"
     done
-    if [ "$cwd_bind" = 1 ] && [ "$cwd_mounted" = 0 ]; then
-      sbpl_quote "$pwd_real"
+    for p in "$launch_path" "${git_extra_rw_paths[@]}" "${sandbox_rw_paths[@]}"; do
+      [ -n "$p" ] && [ -e "$p" ] || continue
+      sbpl_quote "$p"
       add_rule '(allow file-read-data (subpath %s))' "$sbpl_lit"
-    fi
+    done
     for p in "${sb_secrets[@]}"; do
       [ -n "$p" ] || continue
       sbpl_quote "$p"
@@ -862,27 +2781,17 @@ if [ "$env_only" = 1 ]; then
     add_rule '(allow file-write* (regex #"^/dev/ttys[0-9]+$"))'
     sbpl_quote "$seatbelt_tmp"
     add_rule '(allow file-write* (subpath %s))' "$sbpl_lit"
-    sb_writes=(
-      "$home_dir/.omp/agent" "$home_dir/.omp/logs" "$home_dir/.omp/cache"
-      "$home_dir/.omp/debug" "$home_dir/.omp/wt"
-      "$home_dir/.omp/snapcompact-savings.jsonl"
-      "$home_dir/.omp/run/session-owners" "$home_dir/.omp/run/mnemopi"
-      "$home_dir/.omp/run/daemon/modules/mcp"
-      "$home_dir/.config/r3" "$home_dir/Projects" "$home_dir/go"
-      "$home_dir/.cache/uv" "$home_dir/.cache/pip" "$home_dir/.cache/bun"
-      "$home_dir/.cache/go-build" "$home_dir/.cache/ms-playwright"
-      "$home_dir/.cache/omp" "$home_dir/.cache/codebase-memory-mcp"
-      "$home_dir/.bun/install/cache"
-      "$home_dir/.cargo/registry" "$home_dir/.cargo/git"
-      "$home_dir/.local/state" "$home_dir/.local/share/zoxide"
-      "$home_dir/.local/share/direnv"
-      "${sb_library_caches[@]}"
-    )
-    [ "$plugins_rw" = 1 ] && sb_writes+=("$home_dir/.omp/plugins")
-    [ "$dots_rw" = 1 ] && sb_writes+=("$dots_dir")
-    if [ "$cwd_bind" = 1 ] && [ "$cwd_mounted" = 0 ]; then
-      sb_writes+=("$pwd_real")
+    sb_writes=("${agent_rw_dirs[@]}" "${agent_rw_files[@]}")
+    sb_writes+=("$home_dir/Library/Caches/omp")
+    if [ "$launch_rw" = 1 ]; then
+      sb_writes+=("$launch_path")
     fi
+    for p in "${git_extra_rw_paths[@]}"; do
+      sb_writes+=("$p")
+    done
+    for p in "${sandbox_rw_paths[@]}"; do
+      sb_writes+=("$p")
+    done
     for p in "${sb_writes[@]}" "$gpg_home" "$gh_config_dir" "$agent_data"; do
       [ -e "$p" ] || continue
       sbpl_quote "$p"
@@ -890,6 +2799,11 @@ if [ "$env_only" = 1 ]; then
     done
 
     # Final write denies win inside any writable root above.
+    for p in "${git_ro_paths[@]}" "$home_dir/.local/state/mise" "$git_snap_base"; do
+      [ -n "$p" ] || continue
+      sbpl_quote "$p"
+      add_rule '(deny file-write* (subpath %s))' "$sbpl_lit"
+    done
     sbpl_quote "$dots_dir/.config/gh"
     add_rule '(deny file-write* (subpath %s))' "$sbpl_lit"
     sbpl_quote "$agent_config"
@@ -941,6 +2855,11 @@ if [ "$env_only" = 1 ]; then
       add_rule '(deny process-exec (literal "%s"))' "$p"
     done
 
+    if [ -n "${OMP_SANDBOX_PRINT:-}" ]; then
+      printf '%s' "$profile_text"
+      exit 0
+    fi
+
     if ! "$sandbox_exec" -p "$profile_text" -- /usr/bin/true; then
       warn "the macOS Seatbelt sandbox could not start; refusing to run omp unsandboxed"
       warn "fix sandbox-exec, or set OMP_NO_SANDBOX=1 to run omp directly"
@@ -991,10 +2910,7 @@ if command -v secret-tool >/dev/null 2>&1; then
 fi
 
 # The human keyring is never mounted: nothing in the sandbox signs as the
-# human any more. gpg still resolves a homedir, so record the path for the
-# secret refusal list below and leave the (empty, tmpfs) home as its homedir.
-human_gpg=$(env -u GNUPGHOME gpgconf --list-dirs homedir 2>/dev/null) || human_gpg=""
-[ -n "$human_gpg" ] || human_gpg="$home_dir/.gnupg"
+# human any more. The (empty, tmpfs) home is the sandbox gpg's homedir.
 
 # omp's in-process auto-update would try to write its read-only install; turn
 # it off for this run only (the user's config.yml keeps update.auto as they set
@@ -1087,45 +3003,49 @@ fi
 if [ -d "$dots_dir/.config/gh" ]; then
   bwrap_args+=(--tmpfs "$dots_dir/.config/gh")
 fi
-add_rw "$home_dir/Projects"
-add_rw "$home_dir/go"
+add_ro "$home_dir/Projects"
+add_ro "$home_dir/go"
 
 # omp's state tree: read-only as a whole (run/ holds the host daemon token,
-# plugins/ and extensions/ are host-executed code), with only the directories
-# omp actually writes bound back writable: session/transcript/memory databases
-# and blobs in agent/, the log stream, caches, debug readiness files, isolated
-# worktrees under wt/, and the snap-compaction savings ledger.
+# plugins/ and extensions/ are host-executed code). Inside agent/, only the
+# runtime state omp writes is bound back writable: sessions, caches, memory,
+# isolated worktrees and the sqlite databases with their sidecars. config.yml,
+# extensions/, skills/, rules/ and mcp.json stay read-only.
 if [ -d "$home_dir/.omp" ]; then
   bwrap_args+=(--ro-bind "$home_dir/.omp" "$home_dir/.omp")
-  for state_dir in agent logs cache debug wt; do
-    add_rw "$home_dir/.omp/$state_dir"
-  done
-  add_rw "$home_dir/.omp/snapcompact-savings.jsonl"
-  # Session-owner locks and the memory store take write locks at startup.
-  add_rw "$home_dir/.omp/run/session-owners"
-  add_rw "$home_dir/.omp/run/mnemopi"
-  # MCP tool-list cache (SQLite); the rest of run/daemon stays read-only.
-  add_rw "$home_dir/.omp/run/daemon/modules/mcp"
-  # Plugin management rewrites this tree, but plugins are code omp loads, so it
-  # stays read-only unless the caller opts in for that one command.
-  if [ "$plugins_rw" = 1 ]; then
-    add_rw "$home_dir/.omp/plugins"
+  if [ -d "$omp_agent_dir" ]; then
+    bwrap_args+=(--ro-bind "$omp_agent_dir" "$omp_agent_dir")
   fi
+  for _p in "${agent_rw_dirs[@]}" "${agent_rw_files[@]}"; do
+    case "$_p" in
+    "$home_dir/.omp"/*) add_rw "$_p" ;;
+    esac
+  done
+  # The host daemon token and sockets stay out of reach: an empty tmpfs over
+  # run/daemon and run/daemons hides them. The MCP tool-list cache is bound
+  # back in on top, and bwrap creates the parent dirs inside the tmpfs.
+  bwrap_args+=(--tmpfs "$home_dir/.omp/run/daemon")
+  if [ -d "$home_dir/.omp/run/daemon/modules/mcp" ]; then
+    bwrap_args+=(--bind "$home_dir/.omp/run/daemon/modules/mcp" "$home_dir/.omp/run/daemon/modules/mcp")
+  fi
+  bwrap_args+=(--tmpfs "$home_dir/.omp/run/daemons")
 fi
 
-# Agent toolchains. ~/.local is read-only: it holds the omp binary and the
-# sandbox wrapper, and the keyring directory is masked separately.
+# Agent toolchains. ~/.local is read-only: it holds the omp binary, the mise
+# install data and the sandbox wrapper, and the keyring directory is masked
+# separately.
 add_rw "$home_dir/.config/r3"
 
-# Caches: the tree is read-only except the package/build caches tools rewrite.
-# ~/.cache/omp is writable for omp's own databases, but the host auto-update
-# stamp/log/lock are masked with /dev/null so a sandbox cannot forge or suppress
-# the host update. /dev/null also covers the not-yet-created case.
+# Caches: the human's tree is read-only. The agent gets its own private tree
+# (uv/pip/bun/go/cargo/npm/mise via env vars), and ~/.cache/omp is writable for
+# omp's own databases, but the host auto-update stamp/log/lock are masked with
+# /dev/null so a sandbox cannot forge or suppress the host update. /dev/null
+# also covers the not-yet-created case.
 if [ -d "$home_dir/.cache" ]; then
   bwrap_args+=(--ro-bind "$home_dir/.cache" "$home_dir/.cache")
-  for cache_dir in uv pip bun go-build ms-playwright omp codebase-memory-mcp; do
-    add_rw "$home_dir/.cache/$cache_dir"
-  done
+  add_rw "$agent_cache_dir"
+  add_rw "$home_dir/.cache/omp"
+  add_rw "$home_dir/.cache/codebase-memory-mcp"
   if [ -d "$home_dir/.cache/omp" ]; then
     for update_file in update-stamp update.log update.lock; do
       bwrap_args+=(--ro-bind /dev/null "$home_dir/.cache/omp/$update_file")
@@ -1133,32 +3053,24 @@ if [ -d "$home_dir/.cache" ]; then
   fi
 fi
 
-# Toolchain trees are read-only apart from the package caches builds fill.
-# Binaries and shims (~/.bun/bin, ~/.cargo/bin, ~/.asdf/shims) stay read-only:
-# they are on the host PATH, so a planted entry would run as the human.
+# Toolchain trees are read-only: binaries and shims (~/.bun/bin, ~/.cargo/bin,
+# ~/.asdf/shims) are on the host PATH, so a planted entry would run as the
+# human. CARGO_HOME points at the agent's private tree below.
 add_ro "$home_dir/.bun"
-add_rw "$home_dir/.bun/install/cache"
 add_ro "$home_dir/.cargo"
-add_rw "$home_dir/.cargo/registry"
-add_rw "$home_dir/.cargo/git"
 add_ro "$home_dir/.asdf"
 if [ -d "$home_dir/.local" ]; then
   bwrap_args+=(--ro-bind "$home_dir/.local" "$home_dir/.local")
-  bwrap_args+=(--tmpfs "$home_dir/.local/share/keyrings")
-  # fj keeps the human's Forgejo token in this dir and has no env override, so
-  # mask it, then bind the keys.json of the agent's Forgejo account (made by
-  # ~/.config/omp-agent/forgejo/register.sh) when it exists.
-  if [ -d "$home_dir/.local/share/forgejo-cli" ]; then
-    bwrap_args+=(--tmpfs "$home_dir/.local/share/forgejo-cli")
-    agent_fj_keys=$agent_config/forgejo/fj/forgejo-cli/keys.json
-    [ -f "$agent_fj_keys" ] &&
-      bwrap_args+=(--ro-bind "$agent_fj_keys" "$home_dir/.local/share/forgejo-cli/keys.json")
+  # The agent gets its own persistent state tree over ~/.local/state and a
+  # private zoxide data dir. The human's direnv allow-list stays read-only so
+  # the agent cannot approve its own .envrc, their mise trust store stays
+  # readable read-only, and the persisted git-tamper snapshots are hidden by
+  # the state bind.
+  bwrap_args+=(--bind "$agent_state_dir" "$home_dir/.local/state")
+  bwrap_args+=(--bind "$agent_state_dir/zoxide" "$home_dir/.local/share/zoxide")
+  if [ -d "$home_dir/.local/state/mise" ]; then
+    bwrap_args+=(--ro-bind "$home_dir/.local/state/mise" "$home_dir/.local/state/mise")
   fi
-  # Data that interactive tools rewrite as they run: zoxide's database,
-  # direnv's allow-list, and the per-tool directories inside ~/.local/state.
-  for writable in state share/zoxide share/direnv; do
-    add_rw "$home_dir/.local/$writable"
-  done
 fi
 
 # Both forges' credentials, bound read-only at one fixed path: git's GitHub
@@ -1230,13 +3142,11 @@ add_ro "$home_dir/.diagram-design"
 # would carry the keyring back in.
 bwrap_args+=(--unsetenv GNUPGHOME)
 
-# Wayland (TUI clipboard/paste) and pipewire are sockets, not the session bus.
+# Wayland socket only: omp's TUI clipboard/paste needs it. PipeWire/Pulse
+# (audio), the session bus and multiplexer/container sockets stay out.
 if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "$runtime_dir/$WAYLAND_DISPLAY" ]; then
   bwrap_args+=(--bind "$runtime_dir/$WAYLAND_DISPLAY" "$runtime_dir/$WAYLAND_DISPLAY")
 fi
-for sock in pipewire-0 captain-miao miao; do
-  [ -e "$runtime_dir/$sock" ] && bwrap_args+=(--ro-bind "$runtime_dir/$sock" "$runtime_dir/$sock")
-done
 
 # Credential transport and session services the sandbox must not see. No host
 # gpg-agent is reached: signing here never leaves the sandbox.
@@ -1249,54 +3159,40 @@ bwrap_args+=(
   --unsetenv GH_ENTERPRISE_TOKEN
   --unsetenv GITHUB_ENTERPRISE_TOKEN
   --unsetenv GH_CONFIG_DIR
+  --unsetenv OMP_DAEMON_TCP
+  --unsetenv OMP_DAEMON_RESUME
+  --setenv OMP_DAEMON_DIR /var/empty/omp-sandbox
+  --setenv XDG_STATE_HOME "$agent_state_dir"
+  --setenv _ZO_DATA_DIR "$_ZO_DATA_DIR"
   --setenv XDG_RUNTIME_DIR "$runtime_dir"
   --setenv PATH "$clean_path"
-  --setenv OMP_SANDBOX 1
+  --setenv OMP_SANDBOX bwrap
+  --setenv UV_CACHE_DIR "$UV_CACHE_DIR"
+  --setenv PIP_CACHE_DIR "$PIP_CACHE_DIR"
+  --setenv BUN_INSTALL_CACHE_DIR "$BUN_INSTALL_CACHE_DIR"
+  --setenv GOMODCACHE "$GOMODCACHE"
+  --setenv GOCACHE "$GOCACHE"
+  --setenv GOENV "$GOENV"
+  --setenv CARGO_HOME "$CARGO_HOME"
+  --setenv npm_config_cache "$npm_config_cache"
+  --setenv MISE_CACHE_DIR "$MISE_CACHE_DIR"
+  --setenv MISE_STATE_DIR "$MISE_STATE_DIR"
 )
 
-# .zshrc attaches the interactive shell to the host's "main" zellij session.
-# The host server socket is not in this runtime dir, so an agent shell would
-# either fail to attach or spawn a sandbox-only server; opt out instead.
-bwrap_args+=(--setenv ZELLIJ_AUTOATTACH 0)
+# Run from the caller's directory. The launch repo (git toplevel of the cwd, or
+# the cwd outside a repo) is the only project tree bound writable; ~/Projects
+# and ~/go are read-only otherwise. The shared protected-root table decides
+# what may be writable.
+launch_rw=0
+if launch_writable_candidate; then
+  launch_rw=1
+fi
 
-# Run from the caller's directory. A project often sits directly in $HOME
-# (~/the-g-house), so a cwd under the home tmpfs is bound too: only that one
-# tree appears, not the dotfiles and key material the masks above removed. The
-# paths that would expose them are refused: $HOME itself (and any ancestor of
-# it, /home included) and a cwd that contains or is one of the private dirs.
-# A cwd already inside a tree mounted above needs no extra bind: the tree's
-# bind (read-only or writable) already decided its access, and re-binding it
-# would re-expose a read-only path writable.
-cwd_bind=1
-[ -d "$PWD" ] || cwd_bind=0
-# Resolve the physical path: a cwd that is a symlinked dotfile (~/.config/nvim
-# -> the dots checkout) must inherit the target tree's access, not get a fresh
-# rw bind over a read-only mount or a secret directory.
-pwd_real=$(real_path "$PWD" 2>/dev/null) || pwd_real=$PWD
-case "$pwd_real" in
-"$home_dir" | / | /home | /tmp | /run | /dev | /proc | /sys | /usr | /etc | /opt) cwd_bind=0 ;;
-esac
-# ~/.config/git-bot-identity is a leftover from the removed bot extension and
-# may still hold a classic PAT, so it stays off limits like the rest. So does
-# ~/.config/omp-agent: it holds both forges' keys, and only the read-only bind
-# at /run/omp-agent may expose them.
-for secret in "$human_gpg" "$home_dir/.gnupg" "$home_dir/.ssh" "$home_dir/.local" \
-  "$home_dir/.config/gh" "$home_dir/.config/git-bot-identity" \
-  "$agent_config" "$home_dir/.cc-safety-net"; do
-  [ -n "$secret" ] || continue
-  # A cwd inside a secret dir would bind the real files back in; a cwd that is
-  # an ancestor of one would bind the whole tree.
-  case "$pwd_real" in "$secret" | "$secret/"*) cwd_bind=0 ;; esac
-  case "$secret/" in "$pwd_real/"*) cwd_bind=0 ;; esac
-done
-
-cwd_mounted=0
-for root in "$home_dir/Projects" "$dots_dir" "$home_dir/go" \
-  "$home_dir/.omp" "$home_dir/.cache" "$home_dir/.bun" "$home_dir/.cargo" \
-  "$home_dir/.asdf" "$home_dir/.local" "$home_dir/.config/r3" \
-  "$home_dir/.oh-my-zsh" "$home_dir/.agents" "$home_dir/.diagram-design"; do
-  case "$pwd_real/" in "$root/"*) cwd_mounted=1; break ;; esac
-done
+sandbox_writable_value=$(sandbox_writable_value_for "$launch_rw")
+bwrap_args+=(
+  --setenv OMP_SANDBOX_WRITABLE "$sandbox_writable_value"
+  --setenv OMP_SANDBOX_RESTART_FILE "$restart_file"
+)
 
 bwrap_args+=(--ro-bind "$overlay" /run/omp-sandbox-config.yml)
 bwrap_args+=(--ro-bind "$shim_dir" /run/omp-sandbox-bin)
@@ -1333,16 +3229,75 @@ scan_dots_links() {
 scan_dots_links "$home_dir"
 scan_dots_links "$home_dir/.config"
 
-# Bind the cwd after the symlinks, so --chdir follows a cwd that is itself a
-# dots symlink (~/.config/nvim) into the mounted checkout.
-if [ "$cwd_bind" = 1 ]; then
-  if [ "$cwd_mounted" = 1 ]; then
-    # The physical path exists inside its mount; the textual one may be a
-    # symlink that the sandbox only recreates for dots links.
-    bwrap_args+=(--chdir "$pwd_real")
-  else
-    bwrap_args+=(--bind "$PWD" "$PWD" --chdir "$PWD")
+# Extra owner-opted writable paths, then the launch repo over the read-only
+# project tree, plus a linked worktree's / submodule's git dir and common dir
+# when they sit outside the launch repo, then read-only git metadata over the
+# writable trees. Order is what makes the narrow rules win.
+for _p in "${sandbox_rw_paths[@]}"; do
+  bwrap_args+=(--bind "$_p" "$_p")
+done
+if [ "$launch_rw" = 1 ]; then
+  bwrap_args+=(--bind "$launch_path" "$launch_path")
+fi
+for _p in "${git_extra_rw_paths[@]}"; do
+  [ -e "$_p" ] && bwrap_args+=(--bind "$_p" "$_p")
+done
+# Secret masks after the writable binds, so a broad RW entry cannot re-expose
+# them; the human keyring, the human Forgejo token and the mise trust store
+# stay masked or read-only.
+if [ -d "$home_dir/.local" ]; then
+  bwrap_args+=(--tmpfs "$home_dir/.local/share/keyrings")
+  if [ -d "$home_dir/.local/share/forgejo-cli" ]; then
+    bwrap_args+=(--tmpfs "$home_dir/.local/share/forgejo-cli")
+    agent_fj_keys=$agent_config/forgejo/fj/forgejo-cli/keys.json
+    [ -f "$agent_fj_keys" ] &&
+      bwrap_args+=(--ro-bind "$agent_fj_keys" "$home_dir/.local/share/forgejo-cli/keys.json")
   fi
+  if [ -d "$home_dir/.local/state/mise" ]; then
+    bwrap_args+=(--ro-bind "$home_dir/.local/state/mise" "$home_dir/.local/state/mise")
+  fi
+fi
+bwrap_protected_visible() {
+  local p=$1 root
+  if [ "$launch_rw" = 1 ] && path_under "$p" "$launch_path"; then
+    return 0
+  fi
+  for root in "${git_extra_rw_paths[@]}" "${sandbox_rw_paths[@]}"; do
+    path_under "$p" "$root" && return 0
+  done
+  return 1
+}
+for _p in "${git_ro_paths[@]}"; do
+  [ -n "$_p" ] || continue
+  [ -e "$_p" ] || continue
+  bwrap_protected_visible "$_p" && bwrap_args+=(--ro-bind "$_p" "$_p")
+done
+if [ "$launch_rw" = 1 ]; then
+  # The physical path exists inside its mount; the textual one may be a
+  # symlink that the sandbox only recreates for dots links.
+  bwrap_args+=(--chdir "$pwd_real")
+fi
+# A cwd inside a read-only mounted tree (dots, Projects, a toolchain tree)
+# still needs --chdir; it already has its mount above.
+if [ "$launch_rw" = 0 ]; then
+  for root in "$home_dir/Projects" "$dots_dir" "$home_dir/go" \
+    "$home_dir/.omp" "$home_dir/.cache" "$home_dir/.bun" "$home_dir/.cargo" \
+    "$home_dir/.asdf" "$home_dir/.local" "$home_dir/.config/r3" \
+    "$home_dir/.oh-my-zsh" "$home_dir/.agents" "$home_dir/.diagram-design"; do
+    case "$pwd_real/" in
+    "$root/"*)
+      bwrap_args+=(--chdir "$pwd_real")
+      break
+      ;;
+    esac
+  done
+fi
+
+if [ -n "${OMP_SANDBOX_PRINT:-}" ]; then
+  printf 'bwrap'
+  printf ' %q' "${bwrap_args[@]}"
+  printf '\n'
+  exit 0
 fi
 
 # GIT_CONFIG_VALUE_n and identity/ssh overrides exported in the caller's shell
@@ -1371,7 +3326,7 @@ probe_key=$(
   } | sed -E 's#omp-sandbox-[^[:space:]]*#omp-sandbox-TMP#g' |
     sha256sum | cut -d' ' -f1
 ) || probe_key=""
-probe_file=${XDG_CACHE_HOME:-$HOME/.cache}/omp/sandbox-probe
+probe_file=$git_snap_base/sandbox-probe
 probe_ok=0
 if [ -n "$probe_key" ] && [ -r "$probe_file" ]; then
   [ "$(cat "$probe_file" 2>/dev/null)" = "$probe_key" ] && probe_ok=1

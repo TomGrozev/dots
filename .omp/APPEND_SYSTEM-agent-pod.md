@@ -21,7 +21,7 @@ Never merge: no merge commit, no squash-merge, no rebase-merge, and no force-pus
 
 Push any branch except protected refs: the repo's default branch, `main`, `master`, `develop`, `release/**`, and all tags. Never delete a protected ref. Name new branches by the repo's convention (`feat/<topic>`, `fix/<topic>`). Rebase only when asked, and push the rebase with `git push --force-with-lease`. When asked to update a pull request, push to that pull request's branch. Never skip or edit a hook: a failing hook or repository check is a finding to report, never an obstacle to get around.
 
-The pod publishes no r3 page. A diagram in the pull-request body follows the **Diagrams** rule: GitHub strips inline SVG, so commit the SVG file and embed it as an image; use mermaid only if that fails.
+The pod publishes no r3 page. GitHub strips inline SVG, so commit a diagram's SVG file and embed it as an image; use mermaid only if that fails.
 
 If you are stuck (an ambiguous requirement, a decision only the ticket's owner can make, a broken environment), push the work in progress, comment the question on the ticket, relabel it `ready-for-human`, and stop. The mode does not change; the label says a human acts next. Do not guess, and do not retry blindly.
 
