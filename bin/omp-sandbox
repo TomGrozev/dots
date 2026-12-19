@@ -1399,6 +1399,7 @@ agent_rw_dirs+=(
   "$agent_cache_dir"
   "$agent_state_dir"
   "$home_dir/.cache/omp"
+  "$home_dir/.cache/codebase-memory-mcp"
 )
 for _f in "${omp_agent_rw_files[@]}"; do
   agent_rw_files+=("$omp_agent_dir/$_f")
@@ -2375,7 +2376,42 @@ if [ "$env_only" = 1 ]; then
     landlock_rule() {
       landlock_args+=(--landlock-rule "path-beneath:$1:$2")
     }
-    landlock_rule read-file,read-dir,execute /
+    # Landlock can only add rights, so read access on / would expose the host
+    # daemon token in ~/.omp/run/daemon. Listing stays tree-wide (names only);
+    # file reads and execute are granted per entry down to ~/.omp/run, skipping
+    # the daemon dirs. Entries created later in those ancestor dirs stay
+    # unreadable until the next launch.
+    landlock_rule read-dir /
+    landlock_hidden=()
+    for _p in "$home_dir/.omp/run/daemon" "$home_dir/.omp/run/daemons"; do
+      _p=$(realpath -m -- "$_p")
+      landlock_hidden+=("$_p")
+    done
+    landlock_read_tree() {
+      local dir=$1 e h descend
+      local -a entries
+      local restore
+      restore=$(shopt -p nullglob dotglob)
+      shopt -s nullglob dotglob
+      entries=("${dir%/}"/*)
+      eval "$restore"
+      for e in "${entries[@]}"; do
+        [ -e "$e" ] || continue
+        descend=grant
+        for h in "${landlock_hidden[@]}"; do
+          if [ "$e" = "$h" ]; then
+            descend=skip
+            break
+          fi
+          case "$h" in "$e"/*) [ -d "$e" ] && [ ! -L "$e" ] && descend=walk ;; esac
+        done
+        case "$descend" in
+        grant) landlock_rule read-file,execute "$e" ;;
+        walk) landlock_read_tree "$e" ;;
+        esac
+      done
+    }
+    landlock_read_tree /
     landlock_rule "$landlock_write_rights,ioctl-dev" /dev
     landlock_rule "$landlock_write_rights" /tmp
 
@@ -2399,7 +2435,7 @@ if [ "$env_only" = 1 ]; then
         continue
       fi
       if [ -d "$_p" ]; then
-        landlock_rule "$landlock_write_rights" "$_p"
+        landlock_rule "$landlock_write_rights,read-file,execute" "$_p"
       elif [ -f "$_p" ]; then
         landlock_rule write-file,truncate "$_p"
       fi
@@ -3009,6 +3045,7 @@ if [ -d "$home_dir/.cache" ]; then
   bwrap_args+=(--ro-bind "$home_dir/.cache" "$home_dir/.cache")
   add_rw "$agent_cache_dir"
   add_rw "$home_dir/.cache/omp"
+  add_rw "$home_dir/.cache/codebase-memory-mcp"
   if [ -d "$home_dir/.cache/omp" ]; then
     for update_file in update-stamp update.log update.lock; do
       bwrap_args+=(--ro-bind /dev/null "$home_dir/.cache/omp/$update_file")
