@@ -1,20 +1,28 @@
-# AGENT-POD OVERLAY — baked into ~/.omp/agent/config.yml by install.sh when
+# AGENT-POD OVERLAY: baked into ~/.omp/agent/config.yml by install.sh when
 # AGENT_POD=true (see the "Bake the mode's overlay into config.yml" block).
 #
 # install.sh deep-merges this file OVER .omp/config.yml with
-# .omp/merge-config.py, so the config omp loads by default already carries it —
-# no PI_CONFIG_FILES, no --config, no env var. It is deep-merged, so this file
-# names only the keys it changes; everything else is inherited from the base
-# config.
+# .omp/merge-config.py, and the Kelos entrypoint passes ~/.omp/agent/config.yml
+# as a --config overlay. It is deep-merged, so this file names only the keys it
+# changes; everything else is inherited from the base config.
 #
 # The agent image deliberately ships no omp config overlay of its own: the pod
 # gets its entire authored config from the dotfiles clone it runs install.sh
 # from, and everything unattended-specific lives here.
 #
-# Merge rules: objects deep-merge, but arrays and scalars REPLACE wholesale. Every
-# array below (skills.includeSkills, disabledProviders) therefore restates the
-# complete list this layer wants, not just its additions. bash.patterns is the
-# exception: the `merge:` block below derives it from the base list.
+# Merge rules: objects deep-merge, arrays replace wholesale except
+# disabledExtensions/enabledExtensions (appended) and the rule lists such as
+# bash.patterns (prepended). Every array below (skills.includeSkills,
+# disabledProviders) therefore restates the complete list this layer wants, not
+# just its additions. bash.patterns is the exception: the `merge:` block below
+# derives it from the base list.
+#
+# Extension discovery cannot be switched off from config: omp has no setting for
+# it, only the CLI `--no-extensions` flag (or SDK disableExtensionDiscovery).
+# The entrypoint therefore runs `omp -p --no-extensions --config
+# ~/.omp/agent/config.yml`; with --no-extensions the cloned repo's
+# `.omp/extensions/*.ts` never loads, and any extension the pod needs must be
+# named with `-e` on that command line.
 #
 # This profile is the unattended side of the workflow: a Kelos Task pod clones an
 # untrusted repository (the PR-review job clones a PR head) and runs omp with no
@@ -31,8 +39,6 @@
 # boolean false, which would silently leave the backend enabled after the bake.
 memory:
   backend: "off"
-autolearn:
-  enabled: false
 
 # --- Model roles ---------------------------------------------------------------
 # Only the four roles the base config points at anthropic/claude-opus-5-5 are
@@ -51,21 +57,17 @@ autolearn:
 # have no flex variant: `gemma-4-31b` (the tiny, commit and vision fallback) and
 # `bison-1` (the judge decision model) are inherited for that reason, while
 # `qwen4-35b` is restated unchanged because it replaced the flex Qwen ids.
+# `tiny`, `commit` and `vision` already point at `qwen4-35b:off` in the base
+# config, so they are not repeated.
 modelRoles:
-  slow: neuralwatt/mimo-v2.6-pro-flex:auto
-  plan: neuralwatt/mimo-v2.6-pro-flex:auto
-  # mimo-v2.6-pro accepts only the `high` effort. Reviewer and designer
-  # subagents cap effort below that and fail with a RangeError, so they run on
-  # glm-5.3, which accepts low, high and max.
-  review: neuralwatt/glm-5.3-flex:high
-  designer: neuralwatt/glm-5.3-flex:high
+  slow: neuralwatt/kimi-k3.1-pro-flex:auto
+  plan: neuralwatt/kimi-k3.1-pro-flex:auto
+  review: neuralwatt/kimi-k3.1-pro-flex:medium
+  designer: neuralwatt/kimi-k3.1-pro-flex:medium
   task: neuralwatt/deepseek-v4.1-flash-flex:auto
   smol: neuralwatt/deepseek-v4.1-flash-flex:low
-  tiny: neuralwatt/qwen4-35b:off
   writer: neuralwatt/glm-5.3-flash-flex:low
-  commit: neuralwatt/qwen4-35b:off
   advisor: neuralwatt/glm-5.3-flash-flex:low
-  vision: neuralwatt/qwen4-35b:off
   default: neuralwatt/deepseek-v4.1-flash-flex:auto
 
 # --- Fallback chains -----------------------------------------------------------
@@ -78,16 +80,16 @@ retry:
   fallbackChains:
     default:
       - neuralwatt/glm-5.3-flash-flex:high
-      - neuralwatt/mimo-v2.6-pro-flex:auto
+      - neuralwatt/kimi-k3.1-pro-flex:auto
     slow:
-      - neuralwatt/mimo-v2.6-pro-flex:high
+      - neuralwatt/kimi-k3.1-pro-flex:high
       - neuralwatt/glm-5.3-flex:high
     plan:
-      - neuralwatt/mimo-v2.6-pro-flex:high
+      - neuralwatt/kimi-k3.1-pro-flex:high
       - neuralwatt/glm-5.3-flex:high
     task:
       - neuralwatt/glm-5.3-flash-flex:high
-      - neuralwatt/mimo-v2.6-pro-flex:auto
+      - neuralwatt/kimi-k3.1-pro-flex:auto
     smol:
       - neuralwatt/glm-5.3-flash-flex:low
       - neuralwatt/qwen4-35b:high
@@ -153,7 +155,9 @@ disabledProviders:
 # AGENTS.md and RULES.md, so drop only the native provider's project files. This
 # covers `.omp/AGENTS.md`; the providers above cover every other source. Ids are
 # matched as named: a context-file id matches the file name at every directory
-# depth, an extension-module id matches an extension directory.
+# depth. Extension modules from the cloned repository are excluded by the
+# entrypoint's `--no-extensions`, not by `disabledExtensions` (which has no
+# wildcard).
 disabledExtensions:
   - context-file:project:AGENTS.md
   - context-file:project:CLAUDE.md
@@ -184,12 +188,12 @@ async:
 # --- bash command policy -------------------------------------------------------
 # The pod inherits the base config's bash.patterns, its single source: the
 # credential, catastrophic-command, merge and push-bypass denies, then the
-# blanket allow. approvalMode: yolo, which an unattended pod needs, ignores omp's
-# built-in critical-command guard, so those denies are the only catastrophic
-# guard here. Only the base list's `prompt` rules are dropped: a prompt has
-# nobody to answer it, so the call would fail, and the command falls through to
-# the blanket allow instead. `merge:` is read by merge-config.py and never
-# reaches omp.
+# blanket allow. omp's default approvalMode is yolo, which an unattended pod
+# needs and which ignores omp's built-in critical-command guard, so those denies
+# are the only catastrophic guard here. Only the base list's `prompt` rules are
+# dropped: a prompt has nobody to answer it, so the call would fail, and the
+# command falls through to the blanket allow instead. `merge:` is read by
+# merge-config.py and never reaches omp.
 merge:
   dropBashPrompts: true
 

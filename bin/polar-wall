@@ -30,8 +30,8 @@ Commands:
   set <image>      Show an image and remember it.
   nordify <image>  Recolour an image with the Nord palette, keep it in
                    ~/.local/share/polar/wallpapers, and show it.
-  restore          Render any new bundled wallpaper, then re-apply the last
-                   one; cycles if none is known.
+  restore          Render any new bundled wallpaper. Noctalia restores its own
+                   persisted wallpaper at login, so nothing is re-applied.
 
 Bundled wallpapers are the SVGs in ${XDG_CONFIG_HOME:-~/.config}/polar/wallpapers;
 they are rendered with resvg at the focused monitor's resolution into
@@ -151,15 +151,10 @@ next() {
   show "${walls[0]}"
 }
 
+# Noctalia persists and restores its own wallpaper, so login only needs the
+# bundled SVG library rendered into PNGs for the default and library entries.
 restore() {
-  local last
   sync_walls
-  last="$(cat "$STATE_FILE" 2>/dev/null || true)"
-  if [[ -n $last && -f $last ]]; then
-    show "$last"
-  else
-    next
-  fi
 }
 
 case "${1:-}" in

@@ -21,7 +21,7 @@
 //   WORKTREE_GC_INTERVAL_MS=60000 minimum gap between turn-driven sweeps
 //                                 (default 60 min; 0 sweeps every turn)
 
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent"
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent"
 
 const DEFAULT_INTERVAL_MS = 60 * 60_000
 const CLEAR_TIMEOUT_MS = 20_000
@@ -32,7 +32,9 @@ export default function (pi: ExtensionAPI) {
 	let running = false
 	let lastSweep = 0
 
-	async function sweep(ctx: { ui: { notify(message: string, level: string): void } }): Promise<void> {
+	async function sweep(ctx: ExtensionContext): Promise<void> {
+		// Sweeping is process-wide, so a subagent must not trigger it.
+		if (ctx.agent.kind !== "main") return
 		if (running) return
 		running = true
 		lastSweep = Date.now()

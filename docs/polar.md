@@ -51,9 +51,9 @@ per day.
    opens the file in a normal window, so it stays visible when the drop-down
    comes back. A text file opens in nvim in a new ghostty window; other files
    open with `xdg-open`, and yazi keeps running in the drop-down.
-4. **Move around:** `SUPER+hjkl` moves focus one step in that direction:
-   between Hyprland windows, zellij panes, even nvim splits. At an edge it
-   crosses into the neighbouring window, so one motion set covers the whole
+4. **Move around:** `SUPER+hjkl` moves focus one step in that direction between
+   Hyprland windows; inside nvim, `Ctrl+hjkl` moves between splits. At an edge
+   it crosses into the neighbouring window, so one motion set covers the whole
    desktop. `SUPER+Shift+hjkl` moves windows, `SUPER+Ctrl+hjkl` resizes them.
    Workspace 9 runs the scrolling layout as a trial (see Look).
 5. **Focus mode:** press `SUPER+Z`. Gaps vanish, the bar hides, notifications
@@ -122,7 +122,7 @@ per day.
 | `SUPER+`` ` `` | toggle drop-down terminal |
 | `SUPER+Q` / `SUPER+F` / `SUPER+V` | close / fullscreen / float |
 | `SUPER+mouse drag` | move window (left button) / resize (right button) |
-| `SUPER+hjkl` | navigate left/down/up/right (windows, zellij, nvim) |
+| `SUPER+hjkl` | navigate left/down/up/right (windows; nvim splits via `Ctrl+hjkl`) |
 | `SUPER+Shift+hjkl` | move window |
 | `SUPER+Ctrl+hjkl` | resize window |
 | `SUPER+arrow keys` | focus window in that direction |
@@ -209,7 +209,9 @@ A plugin that misbehaves can be turned off by removing it from the
 treatment:
 
 - **Glass**: Ghostty and the seven drop-down TUIs are translucent
-  (background-opacity 0.94) and blurred by the compositor. Blur is global with
+  (client-side `background-opacity = 0.78` in `.config/hypr/ghostty-glass.conf`,
+  an include only the Arch desktop links, so every other host stays opaque) and
+  blurred by the compositor. Blur is global with
   `xray` on (it blurs the wallpaper layer only, so the cost is constant);
   normal windows opt out, while the layer surfaces that float over real
   windows (bar, launcher, notifications, OSD, which-key popup) turn `xray`
@@ -384,7 +386,7 @@ Run through this after install or after editing the config.
 | 5 | `SUPER+Space t`, then again | terminal drops over the screen, then hides but keeps shell history |
 | 6 | Repeat for `f`, `b`, `a`, `g`, `u`, `d` | each opens a centred drop-down and keeps state when hidden |
 | 7 | `SUPER+Space F` / `B` / `A` / `W` | GUI counterparts open as tiled windows |
-| 8 | In a zellij nvim pane: `SUPER+h` at the left split edge | focus leaves nvim, then the zellij pane, then reaches the Hyprland window to the left |
+| 8 | In an nvim split: `Ctrl+h` at the left split edge, then `SUPER+h` | focus leaves the split to nvim's other panes, then `SUPER+h` hands off to the Hyprland window to the left |
 | 9 | `SUPER+Space m r` | border turns yellow, bar shows the `resize` submap name; `hjkl` resizes, `Esc` exits and the border returns |
 | 10 | `SUPER+Z` twice | gaps/bar/notifications off then back on |
 | 11 | `SUPER+Space n d` | notifications muted, Noctalia's DND OSD appears; toggle back |
@@ -409,8 +411,8 @@ Run through this after install or after editing the config.
 **If something fails:** `hyprctl configerrors` for config mistakes,
 `hyprctl reload` to reapply (it also regenerates the cheat sheet). Noctalia
 logs to stderr under the session journal: `journalctl --user | grep -i
-noctalia`. Navigation problems: `polar-nav <dir> --debug` prints each layer's
-decision. A broken experiment can be rolled back from the installer's backup
+noctalia`. Navigation problems: `hyprctl configerrors` and the keymap in
+`.config/hypr/keys.lua` are the single source of every navigation bind. A broken experiment can be rolled back from the installer's backup
 at `~/.config/hypr.bak`.
 
 ## Customising
@@ -424,7 +426,7 @@ at `~/.config/hypr.bak`.
 **Add a scratchpad**: three places:
 
 1. `state.lua`: add to `TUIS`, e.g. `notes = "ghostty --class=polar.tui.notes -e nvim"`.
-2. `rules.lua`: add the name to the `polar-tui-*` loop list (float, centre, 70 % size, special workspace) and, if it should get glass, to the `polar-glass-tui` class regex.
+2. `rules.lua`: add the name to the `polar-tui-*` loop list (float, centre, 80 % monitor-relative size, special workspace) and, if it should get glass, to the `polar-glass-tui` class regex.
 3. `keys.lua`: a leader entry `Polar.tui("notes")`. The special workspace shows up in the bar's workspace widget like any other occupied workspace.
 
 **Change colours or motion**: `.config/hypr/look.lua` owns gaps, borders,
@@ -453,7 +455,6 @@ the process panel.
 - **hyprfocus and hyprglass are version sensitive.** `hyprland-plugins` pins stop short of the running Hyprland, so hyprpm builds main HEAD like it already does for dynamic-cursors; a plugin that fails to build stays off and install.sh warns.
 - **hyprglass cost and opacity.** The glass effect multiplies the window's own alpha, so a window made translucent by a Hyprland `opacity` rule shows weak or broken glass (hyprglass issue 18); Ghostty's client-side `background-opacity` is the kind that works. The preset is deliberately one cheap blur pass on the GTX 1060.
 - **`Ctrl+L` in nvim no longer clears highlights.** The nav keymap in `.config/nvim/lua/config/keymaps.lua` maps `<C-l>` to cross-layer navigation, overriding LazyVim's default clear-highlight binding.
-- **Zellij tab switching stays on `Alt+hjkl`.** `SUPER+hjkl` hands off to the compositor at a zellij pane edge and moves windows; only `Alt+hjkl` (`MoveFocusOrTab`) reaches the neighbouring tab.
 - **Scrolling workspace limits.** On workspace 9, directional focus with a fullscreen window jumps to another monitor instead of scrolling the tape, and `SUPER+Ctrl+hjkl` resizes in pixels, not columns.
 - **The fallback UKI is not splash-free.** Both presets are rebuilt with the splash; only the pre-splash copies in `/var/lib/polar/uki-backup/` are. The systemd-boot preset's `--splash` Arch logo still paints before Plymouth.
 - **The splash password prompt is masked bullets only.** Plymouth reports a count, not the characters; there is no way to show more.

@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Deep-merge a delta overlay onto a base omp config.yml.
 
-Mirrors PI_CONFIG_FILES overlay semantics: dicts merge key-by-key,
-recursively; any other type (including lists) is replaced wholesale by
-the overlay's value.
+Matches omp's own overlay merge semantics for the keys the overlays use:
+dicts merge key by key, recursively. Lists replace wholesale, except
+disabledExtensions and enabledExtensions, whose overlay entries append after
+the base entries, and the rule lists bash.patterns, bashInterceptor.patterns
+and toolInterceptor.rules, whose non-empty overlay entries prepend ahead of the
+base entries (an empty or null overlay list resets the list).
 
 One directive is read here and never written out: an overlay's top-level
 `merge: {dropBashPrompts: true}` keeps the base bash.patterns but drops its
-`prompt` rules, for unattended modes where nobody answers a prompt. It keeps
+`prompt` rules, for the unattended pod where nobody answers a prompt. It keeps
 one deny list for every mode instead of a copy per overlay that drifts.
 
 Used by install.sh to bake a mode's overlay into config.yml at install time:
 config-devcontainer.yml on devcontainer hosts and config-agent-pod.yml in the
-agent pod. Needed because two of those modes never run a shell - captain-miao's
-remote/pooled session spawn (miao-server launches the agent binary directly
-with a hardcoded minimal env) and the pod's kelos_entrypoint.sh (`omp -p`) - so
-a PI_CONFIG_FILES env var set in .profile/.zshenv never reaches the process: the
-overlay has to already be baked into the file omp loads by default.
+agent pod. Needed because the pod entrypoint passes ~/.omp/agent/config.yml as
+a --config overlay, so the baked file must already carry the overlay to rank
+above the cloned repository's project config.
 
 Usage: merge-config.py <base.yml> <overlay.yml> <output.yml>
 """
@@ -25,12 +26,29 @@ import sys
 
 import yaml
 
+APPEND_LISTS = {("disabledExtensions",), ("enabledExtensions",)}
+PREPEND_LISTS = {
+    ("bash", "patterns"),
+    ("bashInterceptor", "patterns"),
+    ("toolInterceptor", "rules"),
+}
 
-def deep_merge(base, overlay):
+
+def deep_merge(base, overlay, path=()):
     if isinstance(base, dict) and isinstance(overlay, dict):
         merged = dict(base)
         for key, value in overlay.items():
-            merged[key] = deep_merge(merged[key], value) if key in merged else value
+            child_path = path + (key,)
+            if key in merged:
+                if child_path in APPEND_LISTS and isinstance(merged[key], list) and isinstance(value, list):
+                    merged[key] = [*merged[key], *value]
+                elif child_path in PREPEND_LISTS and isinstance(merged[key], list) and isinstance(value, list):
+                    # An empty or null overlay list resets the list instead of prepending.
+                    merged[key] = [*value, *merged[key]] if value else value
+                else:
+                    merged[key] = deep_merge(merged[key], value, child_path)
+            else:
+                merged[key] = value
         return merged
     return overlay
 

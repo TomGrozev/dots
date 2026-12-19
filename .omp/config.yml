@@ -30,7 +30,6 @@ setupVersion: 3
 defaultThinkingLevel: auto
 statusLine:
   transparent: true
-  compactThinkingLevel: true
   showHookStatus: false
   preset: custom
   leftSegments:
@@ -49,38 +48,25 @@ statusLine:
   rightSegments:
     - session_name
     - status
-  sessionAccent: true
 terminal:
   showProgress: true
 tui:
   textSizing: true
   tight: true
-  renderMermaid: true
-  titleState: true
-  hyperlinks: auto
   vimMode: true
   vimModeDisplay: icon
   maxInlineImageRows: 40
   maxInlineImageColumns: 160
 display:
   shimmer: kitt
-  showTokenUsage: true
   cacheMissMarker: true
-  collapseCompacted: true
-steeringMode: one-at-a-time
 memory:
   backend: mnemopi
-autolearn:
-  enabled: false
 mnemopi:
-  llmMode: smol
   recallLimit: 3
   autoRetain: false
 edit:
   mode: hashline
-  fuzzyMatch: true
-github:
-  enabled: false
 task:
   isolation:
     commits: ai
@@ -89,7 +75,6 @@ task:
     security-reviewer: "@slow"
     reviewer: "@review"
   eager: always
-  batch: true
   structured: true
   # implement-spec runs main → ticket lead → seam worker, so a lead must be
   # allowed one more generation. omp 19.4 lowered the default to 1, which
@@ -101,15 +86,9 @@ task:
   softRequestBudget: 60
 dev:
   autoqa: false
-browser:
-  enabled: true
-  headless: true
-computer:
-  enabled: false
 skills:
   customDirectories:
     - ~/.agents/skills
-  enableSkillCommands: true
   # Loaded but kept out of the model's skill catalog: these are reached through
   # /skill when a task calls for them, not by the model's own judgement.
   manualSkills:
@@ -124,20 +103,15 @@ disabledProviders:
   - lm-studio
 advisor:
   enabled: true
-  syncBacklog: "off"
   reviewMode: agent-end
   continueSeverity: blocker
 tools:
-  approvalMode: yolo
   approval:
     mcp__codebase_memory_mcp_delete_project: deny
     mcp__codebase_memory_mcp_index_repository: prompt
     mcp__codebase_memory_mcp_ingest_traces: prompt
 read:
   defaultLimit: 150
-  summarize:
-    enabled: true
-    prose: false
 bashInterceptor:
   enabled: true
 bash:
@@ -533,20 +507,16 @@ bash:
     - match: "*"
       approval: allow
 retry:
-  enabled: true
-  modelFallback: true
   fallbackChains:
     default:
       - neuralwatt/glm-5.3-flash:high
-      - neuralwatt/mimo-v2.6-pro:auto
+      - neuralwatt/kimi-k3.1-pro:auto
     slow:
       - neuralwatt/kimi-k3.1-pro:high
       - neuralwatt/glm-5.3:high
-      - neuralwatt/mimo-v2.6-pro:high
     plan:
       - neuralwatt/kimi-k3.1-pro:high
       - neuralwatt/glm-5.3:high
-      - neuralwatt/mimo-v2.6-pro:high
     task:
       - neuralwatt/glm-5.3-flash:high
     smol:
@@ -559,9 +529,8 @@ retry:
     review:
       - neuralwatt/kimi-k3.1-pro:high
       - neuralwatt/glm-5.3:high
-      - neuralwatt/mimo-v2.6-pro:high
     designer:
-      - neuralwatt/mimo-v2.6-pro:high
+      - neuralwatt/kimi-k3.1-pro:high
       - neuralwatt/glm-5.3:high
     commit:
       - neuralwatt/gemma-4-31b:low
@@ -573,7 +542,6 @@ retry:
     # drops chat models such as @tiny once a decision model is the primary.
     web:
       - web/public
-  usageAwareFallback: false
 secrets:
   enabled: on
 composer:
@@ -586,37 +554,23 @@ commands:
   enableClaudeProject: false
 debug:
   enabled: false
-fetch:
-  enabled: true
 security:
   enabled: true
-shellMinimizer:
-  sourceOutlineLevel: default
 lsp:
   formatOnWrite: true
   diagnosticsOnWrite: false
-extendedContext: false
 compaction:
   thresholdTokens: 160000
-  idleEnabled: true
   idleThresholdTokens: 100000
   experimentalContextManagement: true
 ttsr:
-  contextMode: discard
   repeatMode: after-gap
 snapcompact:
   toolResults: true
-followUpMode: one-at-a-time
-interruptMode: immediate
-doubleEscapeAction: rewind
 treeFilterMode: default
 error:
   notify: "on"
-power:
-  sleepPrevention: idle
 hideThinkingBlock: true
 personality: pragmatic
-isolation:
-  backend: auto
 update:
   auto: true

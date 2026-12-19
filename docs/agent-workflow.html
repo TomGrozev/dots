@@ -63,7 +63,7 @@ flowchart TD
   <tr><td>Review gates</td><td>One per row</td><td>None</td></tr>
   <tr><td>Runs in</td><td><code>implement</code>, <code>implement-spec</code></td><td><code>implement</code>, <code>implement-spec</code>, an unattended run</td></tr>
   <tr><td>Review at landing</td><td>Required before merge: my review and squash-merge of the PR in the web UI. An optional r3 pre-review can run before the PR opens</td><td>A PR; my PR review is the human read</td></tr>
-  <tr><td>Commit</td><td>A conventional commit by the agent on the branch, with the Co-authored-by trailer</td><td>A conventional commit by the agent on the branch, with the Co-authored-by trailer</td></tr>
+  <tr><td>Commit</td><td>A conventional commit by the agent on the branch, as its own identity</td><td>A conventional commit by the agent on the branch, as its own identity</td></tr>
 </table>
 <p>The mode rule lives in <code>.omp/skills/to-tickets/SKILL.md</code> § Mode and label: the <code>**Mode:**</code> line is the only source of the mode, and a mismatch with the gate table stops and asks. A stuck unattended run relabels its ticket <code>ready-for-human</code>. Ad-hoc work with no ticket counts as hitl.</p>
 
@@ -140,7 +140,7 @@ flowchart TD
 </table>
 <table>
   <tr><th>Option</th><th>Reads</th><th>What happens</th></tr>
-  <tr><td>PR</td><td><code>COMMIT.md</code> for the branch and commit rules, then <code>PR.md</code></td><td>A branch, agent commits as its own identity with the Co-authored-by trailer, and the PR body carrying the card, notes and defaults and <code>Closes #N</code>. I review and squash-merge in the web UI. The ticket goes <code>in-review (#n)</code>, and <code>done</code> only at merge. On an <code>implement-spec</code> hand-off: one publish ask, then this path, with fixes from the self-review and checks in one extra commit</td></tr>
+  <tr><td>PR</td><td><code>COMMIT.md</code> for the branch and commit rules, then <code>PR.md</code></td><td>A branch, agent commits as its own identity, and the PR body carrying the card, notes and defaults and <code>Closes #N</code>. I review and squash-merge in the web UI. The ticket goes <code>in-review (#n)</code>, and <code>done</code> only at merge. On an <code>implement-spec</code> hand-off: one publish ask, then this path, with fixes from the self-review and checks in one extra commit</td></tr>
   <tr><td>leave it</td><td>nothing more</td><td>The work stays uncommitted</td></tr>
 </table>
 <p>After the last open ticket of a spec lands, <code>land</code> suggests <code>retro</code> in that session, and <code>calibrate</code> when the last log row is at least 30 days old and 3 specs have closed since. It does this only when the repo is onboarded, not a fork, and not unattended. <code>onboard</code> offers the calibrate baseline.</p>
@@ -175,10 +175,10 @@ Notes:
 
 <h2>Diagrams and pages</h2>
 <ul>
-  <li>A mermaid diagram only for a flow or a structure of 3 or more parts that prose cannot carry. Never for a UI (a screenshot instead), and never to recap the turn.</li>
+  <li>A diagram is one mermaid in chat only where the artifact cannot render SVG; everywhere else it is <code>skill://diagram-design</code> output (SVG). Never for a UI (a screenshot instead), and never to recap the turn.</li>
   <li>The review happens on an r3 diff: one diff artifact per ticket (per ad-hoc task), and each round publishes the current diff to it. The first round of the ticket creates it, whichever gate that is. Every decision is answered in its threads.</li>
-  <li>A page is a one-screen HTML artifact on r3. It shows what chat text and a diff cannot: how the parts fit together, UI states, or 2 to 3 designs side by side. One is made for a UI change; a new module, API, data shape or migration; a change of more than about 10 files or 400 lines; a choice between designs; a ticket graph of 6 or more tickets; or when I ask. A <code>task</code> worker builds it: screenshots for UI states, else one diagram of at most 9 boxes.</li>
-  <li>In a review, the page is linked from the diff summary, and decisions stay on the diff. On a PR, the body links it. Smaller ticket graphs are a mermaid in chat or in the PR body.</li>
+  <li>A page is a diagram-design HTML file under <code>~/.cache/omp-pages/</code> (never <code>/tmp</code>), shown inline with an <code>&lt;iframe&gt;</code>; a tall page splits across frames or exports a PNG. It shows what chat text and a diff cannot: how the parts fit together, UI states, or 2 to 3 designs side by side. One is made for a UI change; a new module, API, data shape or migration; a change of more than about 10 files or 400 lines; a choice between designs; a ticket graph of 6 or more tickets; or when I ask. A <code>task</code> worker builds it: screenshots for UI states, else one diagram of at most 9 boxes.</li>
+  <li>An r3 html artifact is only for content I will review or comment on; code review rounds stay diff artifacts. In a review, the page is linked from the diff summary, and decisions stay on the diff. On a PR, the body links it. Smaller ticket graphs are a mermaid in chat or in the PR body.</li>
 </ul>
 
 <h2>Ask vs do</h2>

@@ -3,18 +3,61 @@
 # dots-brew: run a Homebrew command against the system prefix, even when that
 # prefix is owned by an admin account and not writable by the current user.
 #
+# `dots-brew bundle [--no-upgrade] [--file=PATH]` installs packages/Brewfile.
+# The owner (and any agent) can write that file, so it is never handed to the
+# admin as a Brewfile: only plain tap "x", brew "x" and cask "x" lines are
+# accepted, the missing ones are computed here, and the admin runs fixed
+# `brew tap`, `brew install` and `brew install --cask` commands with their
+# names as arguments in a clean environment (`env -i` under `su -l`).
+#
 # Runs on macOS's bash 3.2.
 
 set -u
 
+usage() {
+  printf 'usage: dots-brew upgrade | dots-brew bundle [--no-upgrade] [--file=PATH] | dots-brew <brew-command> [args...]\n' >&2
+  exit 2
+}
+
+die() {
+  printf 'dots-brew: %s\n' "$*" >&2
+  exit 1
+}
+
 if [ "$#" -eq 0 ]; then
-  printf 'usage: dots-brew upgrade | dots-brew <brew-command> [args...]\n' >&2
-  exit 2
+  usage
 fi
-if [ "$1" = upgrade ] && [ "$#" -gt 1 ]; then
-  printf 'usage: dots-brew upgrade\n' >&2
-  exit 2
-fi
+
+mode=
+no_upgrade=0
+bundle_file=
+case "$1" in
+upgrade)
+  mode=upgrade
+  shift
+  [ "$#" -eq 0 ] || usage
+  ;;
+bundle)
+  mode=bundle
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --no-upgrade) no_upgrade=1 ;;
+    --file=*) bundle_file=${1#--file=} ;;
+    --file)
+      shift
+      [ "$#" -gt 0 ] || usage
+      bundle_file=$1
+      ;;
+    *) usage ;;
+    esac
+    shift
+  done
+  ;;
+*)
+  mode=command
+  ;;
+esac
 
 brew=
 for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew; do
@@ -30,6 +73,7 @@ if [ -z "$brew" ]; then
   printf 'dots-brew: brew not found\n' >&2
   exit 1
 fi
+brew_dir=$(dirname "$brew")
 
 prefix=$("$brew" --prefix 2>/dev/null) || prefix=
 if [ -z "$prefix" ]; then
@@ -37,29 +81,145 @@ if [ -z "$prefix" ]; then
   exit 1
 fi
 
-quoted_brew=$(printf '%q' "$brew")
-if [ "$1" = upgrade ]; then
-  # One command string so the admin is prompted for su only once.
-  command_string="$quoted_brew update && $quoted_brew upgrade"
-else
-  command_string=$quoted_brew
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# env -i clears HOMEBREW_* and every other inherited variable before brew runs.
+# HOME and USER expand in the invoking shell (the owner's shell normally, the
+# admin's login shell under su -l).
+brew_call() {
+  printf 'env -i PATH=%s HOME="$HOME" USER="${USER:-$(id -un)}" TMPDIR=/tmp %s' \
+    "$(shell_quote "$brew_dir:/usr/bin:/bin:/usr/sbin:/sbin")" \
+    "$(shell_quote "$brew")"
+  local arg
   for arg in "$@"; do
-    quoted=$(printf '%q' "$arg")
-    command_string="$command_string $quoted"
+    printf ' %s' "$(shell_quote "$arg")"
   done
+}
+
+list_has() {
+  printf '%s\n' "$1" | grep -Fqx "$2" 2>/dev/null
+}
+
+# full name or, for a tap-qualified name, its short formula/cask name
+name_installed() {
+  local list=$1 name=$2
+  list_has "$list" "$name" && return 0
+  case "$name" in
+  */*) list_has "$list" "${name##*/}" ;;
+  *) return 1 ;;
+  esac
+}
+
+cmds=()
+summary=
+add_summary() {
+  summary=${summary:+$summary }$1
+}
+
+if [ "$mode" = bundle ]; then
+  repo_dir=$(cd "$(dirname "$0")/.." && pwd)
+  [ -n "$bundle_file" ] || bundle_file=$repo_dir/packages/Brewfile
+  [ -r "$bundle_file" ] || die "cannot read Brewfile $bundle_file"
+
+  taps=()
+  formulae=()
+  casks=()
+  lineno=0
+  # Names may not start with '-' (brew would parse them as options) or contain
+  # ':' (tap/formula separators stay '/').
+  pattern='^(tap|brew|cask)[[:space:]]+"([A-Za-z0-9@._+/][A-Za-z0-9@._+/-]*)"[[:space:]]*$'
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    stripped=${line#"${line%%[![:space:]]*}"}
+    [ -n "$stripped" ] || continue
+    case "$stripped" in
+    '#'*) continue ;;
+    esac
+    if [[ "$stripped" =~ $pattern ]]; then
+      kind=${BASH_REMATCH[1]}
+      name=${BASH_REMATCH[2]}
+    else
+      die "$bundle_file:$lineno: refusing unrecognized Brewfile line"
+    fi
+    case "$kind" in
+    tap) taps+=("$name") ;;
+    brew) formulae+=("$name") ;;
+    cask) casks+=("$name") ;;
+    esac
+  done <"$bundle_file"
+
+  installed_taps=$("$brew" tap 2>/dev/null) || installed_taps=
+  installed_formulae=$(HOMEBREW_NO_AUTO_UPDATE=1 "$brew" list --formula 2>/dev/null) || installed_formulae=
+  installed_casks=$(HOMEBREW_NO_AUTO_UPDATE=1 "$brew" list --cask 2>/dev/null) || installed_casks=
+
+  missing_taps=()
+  missing_formulae=()
+  missing_casks=()
+  for name in "${taps[@]}"; do
+    list_has "$installed_taps" "$name" || missing_taps+=("$name")
+  done
+  for name in "${formulae[@]}"; do
+    name_installed "$installed_formulae" "$name" || missing_formulae+=("$name")
+  done
+  for name in "${casks[@]}"; do
+    name_installed "$installed_casks" "$name" || missing_casks+=("$name")
+  done
+
+  if [ "${#missing_taps[@]}" -gt 0 ]; then
+    for name in "${missing_taps[@]}"; do
+      cmds+=("$(brew_call tap -- "$name")")
+      add_summary "$name"
+    done
+  fi
+  if [ "${#missing_formulae[@]}" -gt 0 ]; then
+    cmds+=("$(brew_call install "${missing_formulae[@]}")")
+    for name in "${missing_formulae[@]}"; do add_summary "$name"; done
+  fi
+  if [ "${#missing_casks[@]}" -gt 0 ]; then
+    cmds+=("$(brew_call install --cask "${missing_casks[@]}")")
+    for name in "${missing_casks[@]}"; do add_summary "$name"; done
+  fi
+  if [ -z "$summary" ]; then
+    printf 'dots-brew: everything in %s is installed\n' "$bundle_file"
+    exit 0
+  fi
+  if [ "$no_upgrade" = 0 ]; then
+    cmds+=("$(brew_call update)")
+    cmds+=("$(brew_call upgrade)")
+  fi
+elif [ "$mode" = upgrade ]; then
+  cmds+=("$(brew_call update)")
+  cmds+=("$(brew_call upgrade)")
+  summary=upgrade
+else
+  cmds+=("$(brew_call "$@")")
+  summary=$1
 fi
 
+join_cmds() {
+  local out=$1 cmd
+  shift
+  for cmd in "$@"; do
+    out="$out && $cmd"
+  done
+  printf '%s' "$out"
+}
+
+command_string=$(join_cmds "${cmds[@]}")
+
 if [ -w "$prefix" ]; then
-  if [ "$1" = upgrade ]; then
-    "$brew" update && "$brew" upgrade
-    exit $?
-  fi
-  exec "$brew" "$@"
+  [ "$mode" = bundle ] && printf 'dots-brew: installing: %s\n' "$summary"
+  exec sh -c "$command_string"
 fi
 
 # Homebrew's default prefix is admin-owned and cannot be written without sudo.
 # Run brew as the prefix owner so it can update its own files without sudo.
-owner=$(stat -f '%Su' "$prefix" 2>/dev/null || stat -c '%U' "$prefix" 2>/dev/null) || owner=
+case "$(uname -s)" in
+Darwin) owner=$(stat -f '%Su' "$prefix" 2>/dev/null) || owner= ;;
+*) owner=$(stat -c '%U' "$prefix" 2>/dev/null) || owner= ;;
+esac
 if [ -z "$owner" ] || [ "$owner" = "$(id -un)" ]; then
   printf 'dots-brew: prefix %s is not writable and has no other owner to run as\n' "$prefix" >&2
   exit 1
@@ -69,5 +229,9 @@ if [ ! -t 0 ]; then
   exit 1
 fi
 
-printf 'dots-brew: running brew as %s (owner of %s)\n' "$owner" "$prefix" >&2
-exec su "$owner" -c "$command_string"
+if [ "$mode" = bundle ]; then
+  printf 'Admin will install: %s\n' "$summary"
+else
+  printf 'dots-brew: running brew as %s (owner of %s)\n' "$owner" "$prefix" >&2
+fi
+exec su -l "$owner" -c "$command_string"

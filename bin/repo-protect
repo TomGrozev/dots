@@ -132,13 +132,21 @@ print_request() {
   fi
 }
 
+# curl with the token as a config line on stdin (-K -), so it never appears in
+# the process argument list. Callers set TOKEN and AUTH_SCHEME first.
+curl_auth() {
+  if [ -n "$TOKEN" ]; then
+    printf 'header = "Authorization: %s %s"\n' "$AUTH_SCHEME" "$TOKEN" |
+      curl "$@" -K -
+  else
+    curl "$@"
+  fi
+}
+
 # One request a real run sends. In --dry-run it is printed, never sent.
 request() {
   local method=$1 url=$2 body=${3-}
   local -a args=(-sS -X "$method" -H 'Accept: application/json')
-  if [ -n "$TOKEN" ]; then
-    args+=(-H "Authorization: $AUTH_SCHEME $TOKEN")
-  fi
   if [ -n "$body" ]; then
     args+=(-H 'Content-Type: application/json' --data-binary "$body")
   fi
@@ -148,7 +156,7 @@ request() {
   fi
 
   local response status
-  if ! response=$(curl "${args[@]}" -w '\n%{http_code}' "$url"); then
+  if ! response=$(curl_auth "${args[@]}" -w '\n%{http_code}' "$url"); then
     die "$method $url: request failed"
   fi
   status=${response##*$'\n'}
@@ -162,11 +170,8 @@ request() {
 # An authenticated read, used to decide update-in-place versus create.
 fetch() {
   local -a args=(-sS -H 'Accept: application/json')
-  if [ -n "$TOKEN" ]; then
-    args+=(-H "Authorization: $AUTH_SCHEME $TOKEN")
-  fi
   local response status
-  if ! response=$(curl "${args[@]}" -w '\n%{http_code}' "$1"); then
+  if ! response=$(curl_auth "${args[@]}" -w '\n%{http_code}' "$1"); then
     die "GET $1: request failed"
   fi
   status=${response##*$'\n'}
@@ -184,10 +189,7 @@ probe() {
 
 http_status() {
   local -a args=(-sS -o /dev/null -w '%{http_code}' -H 'Accept: application/json')
-  if [ -n "$TOKEN" ]; then
-    args+=(-H "Authorization: $AUTH_SCHEME $TOKEN")
-  fi
-  curl "${args[@]}" "$1" || printf '000'
+  curl_auth "${args[@]}" "$1" || printf '000'
 }
 
 # The field as text, or null when the field is absent or the JSON unreadable.

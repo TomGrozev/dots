@@ -3,24 +3,22 @@ return {
     "neovim/nvim-lspconfig",
     ---@class PluginLspOpts
     opts = {
-      setup = {
-        emmet_language_server = function()
-          require("lspconfig").emmet_language_server.setup({
-            filetypes = {
-              "css",
-              "eruby",
-              "html",
-              "javascript",
-              "javascriptreact",
-              "less",
-              "sass",
-              "scss",
-              "pug",
-              "typescriptreact",
-              "heex",
-            },
-          })
-        end,
+      servers = {
+        emmet_language_server = {
+          filetypes = {
+            "css",
+            "eruby",
+            "html",
+            "javascript",
+            "javascriptreact",
+            "less",
+            "sass",
+            "scss",
+            "pug",
+            "typescriptreact",
+            "heex",
+          },
+        },
       },
     },
   },

@@ -84,10 +84,6 @@ position = "left"
 reserve_space = false
 smart_auto_hide = true
 
-[location]
-address = "Canberra, Australia"
-custom_schedule = false
-
 [lockscreen]
 fingerprint = false
 
@@ -144,19 +140,13 @@ widget_order = [ "lockscreen-login-box@HDMI-A-1", "lockscreen-widget-00000000000
         [lockscreen_widgets.widget.lockscreen-widget-0000000000000001.settings]
         background = false
 
-# The API key is per host; the Settings UI fills it in. .zshenv already has
+# The API key is per host; the Settings UI fills it in. .zshrc already has
 # NEURALWATT_API_KEY in the environment for the omp plugin.
 [plugin_settings."omertahaoztop/neuralwatt"]
 api_key = ""
 
-[shell]
-polkit_agent = true
-
     [shell.screen_corners]
     enabled = true
-
-[wallpaper.default]
-path = "~/.local/share/polar/wallpapers/aurora-ranges.png"
 
 [wallpaper.last]
 path = "~/.local/share/polar/wallpapers/aurora-ranges.png"

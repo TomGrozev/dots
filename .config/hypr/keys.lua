@@ -46,7 +46,7 @@ local leader = {
     } },
 
     { key = "n", group = "Notifications", desc = "notifications", submenu = {
-        { key = "d", desc = "do-not-disturb", cmd = "polar-dnd" },
+        { key = "d", desc = "do-not-disturb", cmd = "noctalia msg notification-dnd-toggle" },
         { key = "x", desc = "dismiss all", cmd = "noctalia msg notification-clear-active" },
         { key = "h", desc = "restore last", cmd = "noctalia msg notification-invoke-latest" },
     } },
@@ -87,16 +87,6 @@ local function focus(key, dir, label)
         desc   = "Focus " .. label,
         action = hl.dsp.focus({ direction = dir }),
         cmd    = lua_cmd('hl.dispatch(hl.dsp.focus({ direction = "' .. dir .. '" }))'),
-    })
-end
-
-local function nav(key, dir, label)
-    add({
-        chord  = "SUPER + " .. key,
-        group  = "Navigation",
-        desc   = "Navigate " .. label .. " (windows, zellij, nvim)",
-        action = hl.dsp.exec_cmd("polar-nav " .. dir),
-        cmd    = "polar-nav " .. dir,
     })
 end
 
@@ -186,7 +176,7 @@ resize_window("L", "wider", 50, 0)
 
 -- Navigation
 for _, d in ipairs({ { "H", "left" }, { "J", "down" }, { "K", "up" }, { "L", "right" } }) do
-    nav(d[1], d[2], d[2])
+    focus(d[1], d[2], d[2])
 end
 for _, dir in ipairs({ "left", "down", "up", "right" }) do
     focus(dir, dir, dir)

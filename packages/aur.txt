@@ -1,4 +1,3 @@
-asdf-vm
 wlr-which-key
 lutgen-bin
 nordic-theme

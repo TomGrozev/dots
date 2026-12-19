@@ -225,6 +225,12 @@ fi
     '[url "https://github.com/"]' \
     '	insteadOf = git@github.com:' \
     '	insteadOf = ssh://git@github.com/' \
+    '# The sandbox keeps .git/config read-only, and pushing a new branch should' \
+    '# not need to rewrite it: push to the same branch name and set upstream' \
+    '# without writing branch.<name>.remote/merge into the repo config.' \
+    '[push]' \
+    '	default = current' \
+    '	autoSetupRemote = true' \
     '[credential "https://github.com"]' \
     '	helper =' \
     "	helper = $visible/git-credential-github" \

@@ -10,9 +10,7 @@ local FOCUS_ON  = { gaps_in = 0, gaps_out = 0, border_size = 1 }
 local FOCUS_OFF = { gaps_in = 4, gaps_out = 8, border_size = 2 }
 
 local TUIS = {
-    -- ~/.zshrc auto-attaches the `main` zellij session, which is wrong inside the
-    -- drop-down; the env opt-out skips it (the .zshrc guard reads ZELLIJ_AUTOATTACH).
-    term      = "ghostty --class=polar.tui.term -e env ZELLIJ_AUTOATTACH=0 zsh",
+    term      = "ghostty --class=polar.tui.term -e zsh",
     files     = "ghostty --class=polar.tui.files -e yazi",
     top       = "ghostty --class=polar.tui.top -e btop",
     audio     = "ghostty --class=polar.tui.audio -e wiremix",

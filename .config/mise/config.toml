@@ -1,0 +1,29 @@
+# Global mise config, linked to ~/.config/mise/config.toml by install.sh.
+# mise installs into ~/.local/share/mise and exposes shims under
+# ~/.local/share/mise/shims. Versions and checksums are pinned in mise.lock
+# beside this file; updating pins is a maintainer step (`mise lock --global`
+# on a host whose ~/.config/mise links into the repo, then commit). Only the
+# four desktop platforms are locked so the lockfile does not carry checksums
+# for targets this repo never installs on.
+
+[settings]
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64"]
+# Install only versions pinned in mise.lock: re-runs stay offline and never
+# rewrite the committed lockfile.
+locked = true
+
+[tools]
+erlang = "28.2"
+elixir = "1.19.4-otp-28"
+"npm:@hyperlogue/r3" = "2.11.1"
+"github:home-operations/flate" = { version = "0.8.2", bin = "flate" }
+
+[tools."github:DeusData/codebase-memory-mcp"]
+version = "0.13.0"
+bin = "codebase-memory-mcp"
+
+# Linux uses the statically linked "portable" archive so the binary also runs
+# inside containers built on older glibc.
+[tools."github:DeusData/codebase-memory-mcp".platforms]
+linux-x64 = { asset_pattern = "codebase-memory-mcp-linux-amd64-portable.tar.gz" }
+linux-arm64 = { asset_pattern = "codebase-memory-mcp-linux-arm64-portable.tar.gz" }

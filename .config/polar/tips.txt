@@ -4,7 +4,7 @@ Focus mode	SUPER+Z removes gaps, the bar and notifications so one window owns th
 Border colours mean something	Nord blue is normal, yellow means a keyboard mode is waiting (resize), purple is a special workspace, orange marks an urgent window.
 Lowercase is the TUI, Shift is the GUI	In the leader, a opens wiremix and A Pavucontrol, b opens btop and B the per-app process panel, f opens yazi and F Thunar. Both versions of each tool are one letter apart.
 Resize mode	SUPER+Space m r enters resize mode, then hjkl resizes. The border turns yellow and Esc leaves the mode; SUPER+CTRL+H/J/K/L resizes directly without the mode.
-hjkl works across boundaries	SUPER+hjkl moves focus between Hyprland windows, zellij panes and nvim splits. At an edge it crosses into the neighbouring window, so one motion set covers the whole desktop.
+hjkl works across boundaries	SUPER+hjkl moves focus between Hyprland windows and nvim splits. At an edge it crosses into the neighbouring window, so one motion set covers the whole desktop.
 Drag with SUPER	Hold SUPER and drag with the left mouse button to move a floating window; SUPER+right-drag resizes it. Tiling still arranges new windows automatically.
 The cheat sheet can run things	SUPER+/ searches every binding by name. Type "shot", press Enter, and the action runs, the fastest way to learn a key.
 Clipboard history	SUPER+Space c opens everything you have copied, text and images. Type any part of the entry to find it again.
