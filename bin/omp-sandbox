@@ -2306,19 +2306,35 @@ if [ "$env_only" = 1 ]; then
   cleanup_paths+=("$gh_config_dir")
   chmod 700 "$agent_data" "$gh_config_dir"
 
-  # fj reads its login from XDG_DATA_HOME/forgejo-cli; a PATH shim points it at
-  # a private data dir holding only the agent's keys.json.
-  mkdir -p "$agent_data/forgejo-cli"
-  if [ -r "$forgejo_agent/fj/forgejo-cli/keys.json" ]; then
-    ln -sfn "$forgejo_agent/fj/forgejo-cli/keys.json" "$agent_data/forgejo-cli/keys.json"
+  # fj reads its login from XDG_DATA_HOME/forgejo-cli on Linux, but on macOS
+  # it ignores XDG and uses $HOME/Library/Application Support/forgejo-cli.forgejo-cli.
+  # A PATH shim points fj at a private data dir (Linux) or private HOME (macOS)
+  # holding only the agent's keys.json.
+  fj_keys=$forgejo_agent/fj/forgejo-cli/keys.json
+  if [ "$seatbelt" = 1 ]; then
+    fj_home=$agent_data/fj-home
+    fj_app_support="$fj_home/Library/Application Support/forgejo-cli.forgejo-cli"
+    mkdir -p "$fj_app_support"
+    if [ -r "$fj_keys" ]; then
+      ln -sfn "$fj_keys" "$fj_app_support/keys.json"
+    fi
+    fj_shim_set="HOME=$fj_home"
+    fj_shim_export="export HOME"
+  else
+    mkdir -p "$agent_data/forgejo-cli"
+    if [ -r "$fj_keys" ]; then
+      ln -sfn "$fj_keys" "$agent_data/forgejo-cli/keys.json"
+    fi
+    fj_shim_set="XDG_DATA_HOME=$agent_data"
+    fj_shim_export="export XDG_DATA_HOME"
   fi
   real_fj=$(command -v fj 2>/dev/null) || real_fj=""
   if [ -n "$real_fj" ]; then
     printf '%s\n' \
       '#!/bin/sh' \
       '# fj as the agent account: read its login from this launch private data dir.' \
-      "XDG_DATA_HOME=$agent_data" \
-      'export XDG_DATA_HOME' \
+      "$fj_shim_set" \
+      "$fj_shim_export" \
       "exec $real_fj \"\$@\"" >"$shim_dir/fj"
     chmod 755 "$shim_dir/fj"
   fi
