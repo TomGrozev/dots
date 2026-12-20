@@ -13,13 +13,21 @@ Hosts and Coder workspaces use the same path and layout:
 │   ├── token                       # classic PAT, one line, chmod 600
 │   ├── signing-key.asc             # machine account's armored signing key
 │   └── gnupg/                      # or its signing keyring directory
-└── forgejo/
-    ├── ssh-key, ssh-key.pub        # agent SSH key
-    ├── known_hosts
-    ├── signing-key.asc             # agent signing key
-    ├── gnupg/                      # or its signing keyring directory
-    └── fj/forgejo-cli/keys.json    # fj login token
+├── forgejo/
+│   ├── ssh-key, ssh-key.pub        # agent SSH key
+│   ├── known_hosts
+│   ├── signing-key.asc             # agent signing key
+│   ├── gnupg/                      # or its signing keyring directory
+│   └── fj/forgejo-cli/keys.json    # fj login token
+└── llm/                            # devcontainer only
+    ├── neuralwatt-api-key          # NEURALWATT_API_KEY, one line
+    └── anthropic-oauth-token       # ANTHROPIC_OAUTH_TOKEN, one line
 ```
+
+Hosts read the provider keys from the login keyring. In a devcontainer
+`bin/omp-sandbox` reads `llm/` when the caller's env lacks the key, so omp
+gets it in sessions that never carry Coder env secrets, such as Rex panes.
+With the keys stored only as these files, human shells no longer hold them.
 
 A host may keep each forge's key as a `gnupg/` keyring directory. A Coder
 workspace receives the same directory from Coder user secrets, with the armored
@@ -32,7 +40,7 @@ account's own commit email and each key is already registered on its account.
 
 ### Coder workspace secrets
 
-On a Coder workspace, store the seven files as Coder user secrets. Run these
+On a Coder workspace, store these files as Coder user secrets. Run these
 commands once on the host that holds `~/.config/omp-agent/`, logged in to
 Coder, then restart the workspace to pick up changes. Coder writes each file at
 the same path in the workspace home and never deletes old secret files when you
@@ -49,6 +57,8 @@ put forgejo-key   forgejo/signing-key.asc           < <(gpg --homedir $d/forgejo
 put forgejo-ssh   forgejo/ssh-key                   < $d/forgejo/ssh-key
 put forgejo-hosts forgejo/known_hosts               < $d/forgejo/known_hosts
 put forgejo-fj    forgejo/fj/forgejo-cli/keys.json  < $d/forgejo/fj/forgejo-cli/keys.json
+put neuralwatt    llm/neuralwatt-api-key            < <(security find-generic-password -s neuralwatt-api-key -w)
+put anthropic     llm/anthropic-oauth-token         < <(security find-generic-password -s anthropic-oauth-token -w)
 ```
 
 Use `coder secret update omp-agent-<name>` with the same input after rotating a key.
