@@ -362,7 +362,15 @@ bash:
       approval: prompt
     - match: "*git gc --prune*"
       approval: prompt
-    - match: "*git worktree remove*"
+    # Plain `git worktree remove` refuses a dirty worktree, so it deletes
+    # nothing that is not already committed; `--force`/`-f` discards
+    # uncommitted work and still asks.
+    - match: "*git worktree remove*--force*"
+      approval: prompt
+    # `git worktree remove <path> -f` is accepted too, so the pattern allows
+    # the path before -f; a path containing " -f" also asks, which is harmless
+    # next to missing a forced removal.
+    - match: "*git worktree remove* -f*"
       approval: prompt
     - match: "*git config --global*"
       approval: prompt
