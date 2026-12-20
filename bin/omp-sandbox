@@ -2364,6 +2364,19 @@ if [ "$env_only" = 1 ]; then
     fi
   fi
   [ -d "$agent_config" ] && export OMP_AGENT_CONFIG_DIR="$agent_config"
+  if [ "$devcontainer" = 1 ]; then
+    # Sessions that lack the Coder env secrets (Rex panes) carry no provider
+    # keys, so Coder file secrets under the agent config supply them to omp
+    # alone, as the host modes read the keyring.
+    for _pair in NEURALWATT_API_KEY:neuralwatt-api-key ANTHROPIC_OAUTH_TOKEN:anthropic-oauth-token; do
+      _var=${_pair%%:*}
+      _file="$agent_config/llm/${_pair#*:}"
+      if [ -z "${!_var:-}" ] && [ -r "$_file" ]; then
+        _val=$(<"$_file") || _val=""
+        [ -n "$_val" ] && export "$_var=$_val"
+      fi
+    done
+  fi
   # Point omp at an unwritable daemon dir so it skips the host daemon and
   # cannot start a lingering sandbox daemon.
   export OMP_DAEMON_DIR="/var/empty/omp-sandbox"
@@ -2372,6 +2385,14 @@ if [ "$env_only" = 1 ]; then
   if [ "$devcontainer" = 1 ]; then
     setpriv_bin=$(command -v setpriv 2>/dev/null) || setpriv_bin=""
     landlock_write_rights=write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate
+    # A setpriv that handles device ioctls (`--landlock-access fs` takes every
+    # right it knows) blocks terminal ioctls unless /dev grants ioctl-dev. An
+    # older setpriv (util-linux 2.41) rejects the name and never handles the
+    # right, so the grant is added only when setpriv accepts it.
+    landlock_dev_rights=$landlock_write_rights
+    if [ -n "$setpriv_bin" ] && "$setpriv_bin" --landlock-access fs:ioctl-dev -- /bin/true 2>/dev/null; then
+      landlock_dev_rights+=,ioctl-dev
+    fi
     landlock_args=(--landlock-access fs)
     landlock_rule() {
       landlock_args+=(--landlock-rule "path-beneath:$1:$2")
@@ -2412,7 +2433,7 @@ if [ "$env_only" = 1 ]; then
       done
     }
     landlock_read_tree /
-    landlock_rule "$landlock_write_rights,ioctl-dev" /dev
+    landlock_rule "$landlock_dev_rights" /dev
     landlock_rule "$landlock_write_rights" /tmp
 
     landlock_launch_rw=0
