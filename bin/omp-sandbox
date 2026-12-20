@@ -1348,7 +1348,8 @@ if [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
 fi
 
 # The parts of ~/.omp/agent omp writes at runtime: sessions, caches, memory,
-# isolated worktrees, and sqlite databases (with their -shm/-wal/lock sidecars).
+# isolated worktrees, sqlite databases (with their -shm/-wal/lock sidecars)
+# and the secret placeholder key.
 # config.yml, extensions/, skills/, rules/, mcp.json, hooks and .env stay
 # read-only, so the agent cannot change what every later session loads.
 omp_agent_dir=$home_dir/.omp/agent
@@ -1365,6 +1366,7 @@ omp_agent_rw_files=(
   skill-descriptions.db.lock
   codex-client-version.json last-changelog-version
   neuralwatt-free-energy-history.json
+  secret-placeholder.key
 )
 if [ -d "$omp_agent_dir" ] && [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
   for _d in "${omp_agent_rw_dirs[@]}"; do
@@ -1395,6 +1397,23 @@ if [ -d "$omp_agent_dir" ] && [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
           printf '\000\000\000\001\000\056\235\230\015\000\000\000\000\020\000\000'
           dd if=/dev/zero bs=3988 count=1 2>/dev/null
         } >"$_tmp" && [ "$(wc -c <"$_tmp")" -eq 4096 ]; then
+          mv -f "$_tmp" "$_p"
+        else
+          rm -f "$_tmp"
+        fi
+      ) 2>/dev/null || true
+      ;;
+    secret-placeholder.key)
+      # omp creates this key with O_EXCL and rejects an empty file, so an
+      # empty placeholder would break startup; seed a 32-byte base64url key
+      # (43 characters) instead. Keep an existing key so placeholders in
+      # older sessions stay decodable.
+      [ -s "$_p" ] && continue
+      (
+        umask 077
+        _tmp="$_p.init.$$"
+        _key=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
+        if [ "${#_key}" -eq 43 ] && printf '%s' "$_key" >"$_tmp"; then
           mv -f "$_tmp" "$_p"
         else
           rm -f "$_tmp"
