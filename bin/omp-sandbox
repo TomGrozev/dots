@@ -1370,11 +1370,40 @@ if [ -d "$omp_agent_dir" ] && [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
   for _d in "${omp_agent_rw_dirs[@]}"; do
     mkdir -p "$omp_agent_dir/$_d" 2>/dev/null || true
   done
+  # SQLite treats a zero-byte database as rollback-journal mode; switching it
+  # to WAL (or creating a missing journal/WAL) needs a writable directory.
+  # The sandbox keeps ~/.omp/agent read-only so config entries there cannot be
+  # replaced, so seed a missing or empty database with a valid empty WAL-mode
+  # page instead. SQLite then writes only to the pre-created files the rules
+  # already allow.
   for _f in "${omp_agent_rw_files[@]}"; do
-    [ -e "$omp_agent_dir/$_f" ] && continue
+    _p="$omp_agent_dir/$_f"
     case "$_f" in
-    *.db | *.db-shm | *.db-wal | *.lock)
-      (umask 077; : >>"$omp_agent_dir/$_f") 2>/dev/null || true
+    *.db)
+      [ -s "$_p" ] && continue
+      (
+        umask 077
+        _tmp="$_p.wal-init.$$"
+        # A 4096-byte single page: magic, page size 0x1000, WAL format
+        # versions 2/2, payload fractions, change counter 1, page count 1,
+        # 60 zero bytes of freelist/schema/cache/encoding fields, then
+        # version-valid-for 1, SQLite version 3055000 and an empty table
+        # leaf page header.
+        if {
+          printf 'SQLite format 3\0\020\000\002\002\000\100\040\040\000\000\000\001\000\000\000\001'
+          dd if=/dev/zero bs=60 count=1 2>/dev/null
+          printf '\000\000\000\001\000\056\235\230\015\000\000\000\000\020\000\000'
+          dd if=/dev/zero bs=3988 count=1 2>/dev/null
+        } >"$_tmp" && [ "$(wc -c <"$_tmp")" -eq 4096 ]; then
+          mv -f "$_tmp" "$_p"
+        else
+          rm -f "$_tmp"
+        fi
+      ) 2>/dev/null || true
+      ;;
+    *.db-shm | *.db-wal | *.lock)
+      [ -e "$_p" ] && continue
+      (umask 077; : >>"$_p") 2>/dev/null || true
       ;;
     esac
   done
