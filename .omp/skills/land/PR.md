@@ -46,7 +46,9 @@ Line-level review comments have no common command. On GitHub use `gh api`; on Fo
 
 ## Close the tickets
 
-`Closes #N` per tracker ticket in the body closes it on merge. A local ticket goes to `**Status:**` `in-review (#<n>)`: it is not done and not on the frontier. The next `implement` or `implement-spec` run sets it to `done`, naming the PR.
+A spec PR body carries `Closes #<spec>` for the spec issue; that merge closes the spec. Its tickets were already closed when each landed on the integration branch (`implement-spec`), so do not add `Closes #N` for them.
+
+A standalone `implement` PR body carries `Closes #N` for its tracker ticket, which closes it on merge. A local ticket goes to `**Status:**` `in-review (#<n>)`: it is not done and not on the frontier. The next `implement` run sets it to `done`, naming the PR.
 
 ## Hand-offs
 
