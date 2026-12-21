@@ -1,12 +1,12 @@
 modelRoles:
-  slow: anthropic/claude-opus-5-5:auto
-  plan: anthropic/claude-opus-5-5:auto
+  slow: anthropic/claude-opus-5-6:auto
+  plan: anthropic/claude-opus-5-6:auto
   task: neuralwatt/deepseek-v4.1-flash:auto
   smol: neuralwatt/deepseek-v4.1-flash:low
   tiny: neuralwatt/qwen4-35b:off
   writer: neuralwatt/glm-5.3-flash:low
-  review: anthropic/claude-opus-5-5:medium
-  designer: anthropic/claude-opus-5-5:auto
+  review: anthropic/claude-opus-5-6:medium
+  designer: anthropic/claude-opus-5-6:auto
   commit: neuralwatt/qwen4-35b:off
   advisor: neuralwatt/glm-5.3-flash:low
   vision: neuralwatt/qwen4-35b:off
