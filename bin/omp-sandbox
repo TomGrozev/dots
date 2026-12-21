@@ -49,7 +49,7 @@
 # and config keys that run code (core.fsmonitor, core.hooksPath, alias.*,
 # filter drivers and similar), resetting just those keys, so the owner's own
 # edits between sessions are kept. Agent state
-# (~/.omp/{logs,cache,debug}, the configured worktree directory (default
+# (~/.omp/{logs,cache,debug,natives}, the configured worktree directory (default
 # ~/.omp/wt), the snap-compaction ledger) and the writable parts of ~/.omp/agent (sessions,
 # caches, databases, memory) are writable while the rest of ~/.omp/agent
 # (config.yml, extensions/, skills/, rules/) is read-only. Toolchain caches
@@ -783,6 +783,11 @@ fi
 if [ -z "${OMP_SANDBOX_PRINT:-}" ] && [ ! -d "$worktree_dir" ]; then
   mkdir -p -- "$worktree_dir" 2>/dev/null ||
     warn "cannot create worktree directory $worktree_dir"
+fi
+
+if [ -z "${OMP_SANDBOX_PRINT:-}" ] && [ ! -d "$home_dir/.omp/natives" ]; then
+  mkdir -p -- "$home_dir/.omp/natives" 2>/dev/null ||
+    warn "cannot create native addon directory $home_dir/.omp/natives"
 fi
 
 git_tamper_check=0
@@ -1640,7 +1645,7 @@ fi
 # skipped when a mode builds its rules.
 agent_rw_dirs=()
 agent_rw_files=()
-for _d in logs cache debug; do
+for _d in logs cache debug natives; do
   agent_rw_dirs+=("$home_dir/.omp/$_d")
 done
 agent_rw_dirs+=("$worktree_dir")
