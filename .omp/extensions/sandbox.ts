@@ -46,7 +46,7 @@ const promptBlock = sandboxDescription
 			"`git push -u` cannot record the upstream branch because git cannot write config; `push.autoSetupRemote` covers it.",
 			"Git and forges use your own identities (a GitHub token over HTTPS, a Forgejo ssh key), not the user's keys or SSH agent.",
 			"File tools block writes outside the writable roots before they run, and shell writes there fail with EROFS or a permission error. Do not work around either. Ask the user to run `/add-dir <dir>` and then `/sandbox-restart`; they approve it in the terminal and the session resumes.",
-			"Put worktrees under `~/.omp/wt/<repo>/<branch>`.",
+			"Put worktrees under the configured worktree directory (default `~/.omp/wt/<repo>/<branch>`).",
 			"This sandbox applies to subagents too.",
 		].join("\n")
 	: process.env.AGENT_POD === "true"

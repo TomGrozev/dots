@@ -49,8 +49,8 @@
 # and config keys that run code (core.fsmonitor, core.hooksPath, alias.*,
 # filter drivers and similar), resetting just those keys, so the owner's own
 # edits between sessions are kept. Agent state
-# (~/.omp/{logs,cache,debug,wt}, the
-# snap-compaction ledger) and the writable parts of ~/.omp/agent (sessions,
+# (~/.omp/{logs,cache,debug}, the configured worktree directory (default
+# ~/.omp/wt), the snap-compaction ledger) and the writable parts of ~/.omp/agent (sessions,
 # caches, databases, memory) are writable while the rest of ~/.omp/agent
 # (config.yml, extensions/, skills/, rules/) is read-only. Toolchain caches
 # are private to the agent under ~/.cache/omp-agent/<tool>; the human's caches
@@ -99,7 +99,8 @@
 # the mode (bwrap, landlock or seatbelt; unset when a devcontainer runs with
 # OMP_SANDBOX_NO_LANDLOCK=1), OMP_SANDBOX_WRITABLE is the colon-separated list
 # of person-relevant writable roots (launch repo, OMP_SANDBOX_RW entries, git
-# dir outside the launch repo, ~/dots with OMP_SANDBOX_DOTS_RW=1, ~/.omp/wt),
+# dir outside the launch repo, ~/dots with OMP_SANDBOX_DOTS_RW=1, the configured
+# worktree directory (default ~/.omp/wt)),
 # and OMP_SANDBOX_RESTART_FILE is a per-launch request file under
 # ~/.omp/cache/omp-sandbox that omp's /sandbox-restart command writes. After
 # omp exits, a non-empty request file makes the wrapper validate the session
@@ -578,6 +579,212 @@ if _git_info=$(git -C "$PWD" rev-parse --show-toplevel --git-common-dir --git-di
 fi
 launch_path=${launch_root:-$pwd_real}
 
+# omp's worktree directory: OMP_WORKTREE_DIR wins over the worktree.base
+# setting, relative values are ignored, and unset means ~/.omp/wt. Resolve it
+# before any mode builds its rules, and create it first: Landlock can only
+# grant rights to an existing path, and ~/.omp itself is not writable.
+worktree_dir="$home_dir/.omp/wt"
+worktree_refused=""
+
+expand_worktree_path() {
+  local raw=$1
+  case "$raw" in
+  '~') printf '%s\n' "$home_dir" ;;
+  '~/'*) printf '%s\n' "$home_dir/${raw#\~/}" ;;
+  /*) printf '%s\n' "$raw" ;;
+  *) return 1 ;;
+  esac
+}
+
+canonical_worktree_path() {
+  local expanded
+  expanded=$(expand_worktree_path "$1") || return 1
+  command -v realpath >/dev/null 2>&1 || return 1
+  realpath -m -- "$expanded" 2>/dev/null
+}
+
+# Print why a candidate worktree directory is unsafe, or return 1 when it is
+# allowed. Trusted means the owner set it outside the writable repo (env,
+# overlay or global config); project config is writable by the agent, so it
+# cannot unlock protected state under ~/.omp.
+worktree_refusal_reason() {
+  local p=$1 trusted=$2 reason root
+  if [ -e "$p" ] && [ ! -d "$p" ]; then
+    printf 'not a directory\n'
+    return 0
+  fi
+  if reason=$(path_refusal_reason "$p"); then
+    if [ "$reason" = "sandbox state" ] &&
+      { [ "$p" = "$home_dir/.omp/wt" ] || path_under "$p" "$home_dir/.omp/wt"; }; then
+      return 1
+    fi
+    if [ "$trusted" = 1 ] && [ "$reason" = "sandbox state" ] &&
+      path_under "$p" "$home_dir/.omp" && [ "$p" != "$home_dir/.omp" ]; then
+      for root in "$home_dir/.omp/agent" "$home_dir/.omp/plugins" \
+        "$home_dir/.omp/profiles" "$home_dir/.omp/run" \
+        "$home_dir/.omp/update" "$home_dir/.omp/natives" \
+        "$home_dir/.omp/remote-host" "$home_dir/.omp/ssh-control" \
+        "$home_dir/.omp/puppeteer" "$home_dir/.omp/webcache"; do
+        if path_under "$p" "$root" || path_under "$root" "$p"; then
+          printf '%s\n' "$reason"
+          return 0
+        fi
+      done
+      return 1
+    fi
+    printf '%s\n' "$reason"
+    return 0
+  fi
+  return 1
+}
+
+yaml_worktree_base() {
+  local file=$1 line
+  [ -r "$file" ] || return 1
+  line=$(awk '
+    /^worktree:[[:space:]]*(#.*)?$/ { in_worktree = 1; next }
+    in_worktree && /^[^[:space:]#]/ { in_worktree = 0 }
+    in_worktree && /^[[:space:]]+base:[[:space:]]*/ {
+      sub(/^[[:space:]]+base:[[:space:]]*/, "")
+      print
+      found = 1
+      exit
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$file" 2>/dev/null) || return 1
+  printf '%s\n' "$line"
+}
+
+yaml_scalar_value() {
+  local value=$1
+  value=${value%$'\r'}
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  case "$value" in
+  \"*)
+    value=${value#\"}
+    value=${value%%\"*}
+    ;;
+  \'*)
+    value=${value#\'}
+    value=${value%%\'*}
+    ;;
+  *)
+    value=${value%%[[:space:]]#*}
+    value="${value%"${value##*[![:space:]]}"}"
+    ;;
+  esac
+  printf '%s' "$value"
+}
+
+apply_worktree_setting_file() {
+  local file=$1 trusted=$2 label=$3 raw normalized reason
+  raw=$(yaml_worktree_base "$file") || return 1
+  raw=$(yaml_scalar_value "$raw")
+  if normalized=$(canonical_worktree_path "$raw"); then
+    if reason=$(worktree_refusal_reason "$normalized" "$trusted"); then
+      worktree_refused="$raw ($reason) from $label"
+    else
+      worktree_dir=$normalized
+    fi
+  else
+    # Empty, null or relative: omp ignores it and uses the default.
+    worktree_dir="$home_dir/.omp/wt"
+  fi
+  return 0
+}
+
+# Config overlays in precedence order, lowest first: PI_CONFIG_FILES then
+# --config arguments. The last overlay wins.
+worktree_overlay_files=()
+if [ -n "${PI_CONFIG_FILES:-}" ]; then
+  _old_ifs=$IFS
+  IFS=:
+  for _f in $PI_CONFIG_FILES; do
+    [ -n "$_f" ] && worktree_overlay_files+=("$_f")
+  done
+  IFS=$_old_ifs
+fi
+worktree_profile=""
+_i=0
+while [ "$_i" -lt "${#orig_args[@]}" ]; do
+  _arg=${orig_args[$_i]}
+  case "$_arg" in
+  --config=*) worktree_overlay_files+=("${_arg#--config=}") ;;
+  --config)
+    _i=$((_i + 1))
+    [ "$_i" -lt "${#orig_args[@]}" ] &&
+      worktree_overlay_files+=("${orig_args[$_i]}")
+    ;;
+  --profile=*) worktree_profile=${_arg#--profile=} ;;
+  --profile)
+    _i=$((_i + 1))
+    [ "$_i" -lt "${#orig_args[@]}" ] && worktree_profile=${orig_args[$_i]}
+    ;;
+  esac
+  _i=$((_i + 1))
+done
+
+worktree_selected=0
+if [ -n "${OMP_WORKTREE_DIR:-}" ]; then
+  if _wd=$(canonical_worktree_path "$OMP_WORKTREE_DIR"); then
+    if _reason=$(worktree_refusal_reason "$_wd" 1); then
+      worktree_refused="$OMP_WORKTREE_DIR ($_reason) from OMP_WORKTREE_DIR"
+    else
+      worktree_dir=$_wd
+    fi
+    worktree_selected=1
+  fi
+fi
+
+if [ "$worktree_selected" = 0 ]; then
+  for ((_idx = ${#worktree_overlay_files[@]} - 1; _idx >= 0; _idx--)); do
+    _raw=${worktree_overlay_files[$_idx]}
+    [ -n "$_raw" ] || continue
+    case "$_raw" in
+    '~/'*) _overlay="$home_dir/${_raw#\~/}" ;;
+    '~') _overlay="$home_dir" ;;
+    /*) _overlay=$_raw ;;
+    *) _overlay="$pwd_real/$_raw" ;;
+    esac
+    if apply_worktree_setting_file "$_overlay" 1 "--config $_raw"; then
+      worktree_selected=1
+      break
+    fi
+  done
+fi
+
+if [ "$worktree_selected" = 0 ] &&
+  apply_worktree_setting_file "$pwd_real/.omp/config.yml" 0 "project config"; then
+  worktree_selected=1
+fi
+
+worktree_profile=${worktree_profile:-${OMP_PROFILE:-${PI_PROFILE:-}}}
+if [ -z "$worktree_profile" ] || [ "$worktree_profile" = default ]; then
+  _agent_cfg_dir=${PI_CODING_AGENT_DIR:-$home_dir/.omp/agent}
+else
+  _agent_cfg_dir="$home_dir/.omp/profiles/$worktree_profile/agent"
+fi
+_global_cfg=""
+if [ -r "$_agent_cfg_dir/config.yml" ]; then
+  _global_cfg=$_agent_cfg_dir/config.yml
+elif [ -r "$_agent_cfg_dir/config.yaml" ]; then
+  _global_cfg=$_agent_cfg_dir/config.yaml
+fi
+if [ "$worktree_selected" = 0 ] && [ -n "$_global_cfg" ] &&
+  apply_worktree_setting_file "$_global_cfg" 1 "global config"; then
+  worktree_selected=1
+fi
+
+if [ -n "$worktree_refused" ]; then
+  warn "worktree directory $worktree_refused refused; keeping $worktree_dir"
+fi
+
+if [ -z "${OMP_SANDBOX_PRINT:-}" ] && [ ! -d "$worktree_dir" ]; then
+  mkdir -p -- "$worktree_dir" 2>/dev/null ||
+    warn "cannot create worktree directory $worktree_dir"
+fi
+
 git_tamper_check=0
 git_snap_dir=""
 git_snap_common=""
@@ -610,7 +817,7 @@ sandbox_writable_value_for() {
     add_sandbox_writable_path "$p"
   done
   [ "$dots_rw" = 1 ] && add_sandbox_writable_path "$dots_dir"
-  add_sandbox_writable_path "$home_dir/.omp/wt"
+  add_sandbox_writable_path "$worktree_dir"
   printf '%s' "${sandbox_writable_paths[*]}"
 }
 
@@ -1433,9 +1640,10 @@ fi
 # skipped when a mode builds its rules.
 agent_rw_dirs=()
 agent_rw_files=()
-for _d in logs cache debug wt; do
+for _d in logs cache debug; do
   agent_rw_dirs+=("$home_dir/.omp/$_d")
 done
+agent_rw_dirs+=("$worktree_dir")
 for _d in "${omp_agent_rw_dirs[@]}"; do
   agent_rw_dirs+=("$omp_agent_dir/$_d")
 done
@@ -3115,6 +3323,13 @@ if [ -d "$dots_dir/.config/gh" ]; then
 fi
 add_ro "$home_dir/Projects"
 add_ro "$home_dir/go"
+
+# A configured worktree base outside ~/.omp still needs a writable bind; the
+# default and any base inside ~/.omp are handled with agent_rw_dirs below.
+case "$worktree_dir" in
+"$home_dir/.omp" | "$home_dir/.omp"/*) ;;
+*) add_rw "$worktree_dir" ;;
+esac
 
 # omp's state tree: read-only as a whole (run/ holds the host daemon token,
 # plugins/ and extensions/ are host-executed code). Inside agent/, only the
