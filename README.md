@@ -118,7 +118,7 @@ agent config (`~/.omp/agent/` gets `mcp.json`, `AGENTS.md`, `RULES.md`,
 `PERSONALITY.md`, `agents/`, `rules/`, `extensions/`, `themes/`,
 `skills/{implement,land,writing-prose}` and
 `agent-workflow.html`) plus the
-cc-safety-net policy, the omp plugins (`cc-safety-net` and the neuralwatt fork)
+cc-safety-net policy, the omp plugins (`cc-safety-net` and `omp-neuralwatt`)
 and the agent skills. Instead of linking `config.yml`, the
 mode bakes `.omp/config-agent-pod.yml` into it with `.omp/merge-config.py` (the
 same mechanism the devcontainer uses for `config-devcontainer.yml`), and links

@@ -636,6 +636,7 @@ obsolete_paths=(
   "$HOME/.local/share/pi-voice-stt"                           # pi-voice-stt git clone
   "$HOME/.omp/plugins/node_modules/pi-voice-stt"              # pi-voice-stt omp plugin link
   "$HOME/.omp/plugins/node_modules/@mikefreno/omp-neuralwatt" # published neuralwatt port, superseded by the fork spec (see OMP_PLUGINS)
+  "$HOME/.omp/plugins/node_modules/@aliou/pi-neuralwatt"      # old pi-neuralwatt fork, superseded by omp-neuralwatt (see OMP_PLUGINS)
   "$HOME/.config/zellij"                                      # Zellij multiplexer removed from the dotfiles
   "$HOME/.config/captain-miao"                                # captain-miao session manager removed
   "$HOME/.local/bin/miao"                                     # captain-miao binaries
@@ -650,6 +651,7 @@ obsolete_paths=(
 obsolete_plugins=(
   pi-voice-stt                # removed 6f153196
   "@mikefreno/omp-neuralwatt" # superseded by the TomGrozev fork spec (see OMP_PLUGINS)
+  "@aliou/pi-neuralwatt"      # old fork, superseded by TomGrozev/omp-neuralwatt (see OMP_PLUGINS)
 )
 omp_uninstall=""
 if [ -x "$OMP_REAL" ]; then
@@ -675,7 +677,7 @@ for path in "${obsolete_paths[@]}"; do
 done
 # Prune directories the removals above emptied.
 rmdir "$HOME/.pi/agent" "$HOME/.pi" 2>/dev/null || true
-rmdir "$HOME/.omp/plugins/node_modules/@mikefreno" 2>/dev/null || true
+rmdir "$HOME/.omp/plugins/node_modules/@mikefreno" "$HOME/.omp/plugins/node_modules/@aliou" 2>/dev/null || true
 
 # --- Bake the agent pod git identity ---
 # Runs before the (skipped) dotfile wiring below and only for a pod: the pod's
@@ -1507,11 +1509,9 @@ fi
 # git push --force, etc.) and secret-file reads (~/.ssh/*, .env, ~/.aws, …). Strict
 # preset: set CC_SAFETY_NET_LEVEL=strict in the environment (e.g. .zshenv) — check the
 # cc-safety-net docs for the canonical pinning method before adding it.
-# neuralwatt: our fork (TomGrozev/fork-pi-neuralwatt) of @aliou/pi-neuralwatt — the
-# feat/omp-support branch carries the omp adaptations (sub-bar status line, host
-# compat). Pin branch + URL so a fresh install lands on the fork, not the published
-# @mikefreno/omp-neuralwatt port, which lags upstream.
-OMP_PLUGINS=(cc-safety-net "https://github.com/TomGrozev/fork-pi-neuralwatt#feat/omp-support")
+# neuralwatt: our own omp plugin (TomGrozev/omp-neuralwatt), which replaced
+# @aliou/pi-neuralwatt and the published @mikefreno/omp-neuralwatt port.
+OMP_PLUGINS=(cc-safety-net "https://github.com/TomGrozev/omp-neuralwatt")
 
 # Resolve the real binary explicitly: ~/.local/bin/omp may be the sandbox
 # wrapper, and running the plugin installer inside the sandbox would write to
