@@ -32,19 +32,22 @@ statusLine:
   transparent: true
   showHookStatus: false
   preset: custom
+  # The status line is one row: on narrow terminals it drops the lowest-priority
+  # segments first, and earlier entries outrank later ones. Keep the segments
+  # worth reading (git, context, cost) ahead of the ones that can vanish first.
   leftSegments:
     - pi
     - vim
     - model
     - mode
-    - collab
-    - stream
     - path
     - git
-    - pr
     - context_pct
-    - cache
     - cost
+    - cache
+    - pr
+    - stream
+    - collab
   rightSegments:
     - session_name
     - status
