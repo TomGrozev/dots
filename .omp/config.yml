@@ -339,6 +339,46 @@ bash:
       approval: prompt
     - match: "* >> /etc/*"
       approval: prompt
+    # A push to a feat/<topic> or fix/<topic> branch is the workflow's own
+    # step, so it does not prompt. Forced, deleted, pruned, tag, all/mirror and
+    # refspec pushes still do; the push-guard hook and forge rulesets refuse
+    # protected refs regardless. Only '*' wildcards exist, so these guards come
+    # before the allow patterns.
+    - match: "*git *push*--force*"
+      approval: prompt
+    - match: "*git *push* -f*"
+      approval: prompt
+    - match: "*git *push*--delete*"
+      approval: prompt
+    - match: "*git *push* -d*"
+      approval: prompt
+    - match: "*git *push*--prune*"
+      approval: prompt
+    - match: "*git *push*--tags*"
+      approval: prompt
+    - match: "*git *push*--all*"
+      approval: prompt
+    - match: "*git *push*--mirror*"
+      approval: prompt
+    - match: "*git *push*:*"
+      approval: prompt
+    - match: "*git push origin feat/*"
+      approval: allow
+    - match: "*git push origin fix/*"
+      approval: allow
+    - match: "*git push -u origin feat/*"
+      approval: allow
+    - match: "*git push -u origin fix/*"
+      approval: allow
+    - match: "*git push --set-upstream origin feat/*"
+      approval: allow
+    - match: "*git push --set-upstream origin fix/*"
+      approval: allow
+    # `git -C repo push` and `git -c k=v push`, which the plain forms miss.
+    - match: "*git -*push*origin feat/*"
+      approval: allow
+    - match: "*git -*push*origin fix/*"
+      approval: allow
     - match: "*git push*"
       approval: prompt
     # `git -C repo push` and `git -c k=v push` slip past the pattern above.
