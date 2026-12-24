@@ -43,12 +43,14 @@ GITHUB_SETTINGS='{"allow_squash_merge":true,"allow_merge_commit":false,"allow_re
 # is what counts their commits toward the owner's contribution graph.
 GITHUB_RULESET='{"name":"default-branch","target":"branch","enforcement":"active","conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"require_code_owner_review":false,"require_last_push_approval":true,"required_review_thread_resolution":false,"allowed_merge_methods":["squash"]}}]}'
 # Protected branches: only bypass-permission writes reach main, master,
-# develop, release/** or any other default branch. The agent is a plain write
-# collaborator with no bypass, so it cannot create, update or delete them. Tom
-# is the repository admin and bypasses the ruleset "always", so a web-UI squash
-# merge or an emergency push is unaffected. A merge is a push by the merging
-# actor, so the bypass applies to it too.
-GITHUB_PROTECTED_BRANCHES_RULESET='{"name":"protected-branches","target":"branch","enforcement":"active","conditions":{"ref_name":{"include":["~DEFAULT_BRANCH","refs/heads/main","refs/heads/master","refs/heads/develop","refs/heads/release/**"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}]}'
+# develop and release/** when they are not the default branch. The default
+# branch is left to the default-branch ruleset, whose pull_request rule already
+# blocks direct pushes; an update rule there would block merges by actors whose
+# bypass covers pull requests only. The agent is a plain write collaborator
+# with no bypass, so it cannot create, update or delete these branches. Tom is
+# the repository admin and bypasses the ruleset "always", so a web-UI squash
+# merge or an emergency push is unaffected.
+GITHUB_PROTECTED_BRANCHES_RULESET='{"name":"protected-branches","target":"branch","enforcement":"active","conditions":{"ref_name":{"include":["refs/heads/main","refs/heads/master","refs/heads/develop","refs/heads/release/**"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}]}'
 # Protected tags: no tag can be created, moved or deleted without bypass
 # permission, so the agent cannot publish or rewrite a release tag.
 GITHUB_PROTECTED_TAGS_RULESET='{"name":"protected-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["~ALL"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}]}'
@@ -222,6 +224,18 @@ add_renovate_bypass() {
     <<<"$1"
 }
 
+# The protected-branches ruleset for a repository, dropping its default branch
+# from the include list: GitHub rejects the same pattern in include and
+# exclude. An empty or unknown default branch leaves the include list as is.
+github_protected_branches_ruleset() {
+  local default_branch=${1-} body=$GITHUB_PROTECTED_BRANCHES_RULESET
+  if [ -n "$default_branch" ] && [ "$default_branch" != null ]; then
+    body=$(jq -c --arg ref "refs/heads/$default_branch" \
+      '.conditions.ref_name.include |= map(select(. != $ref))' <<<"$body")
+  fi
+  add_renovate_bypass "$body"
+}
+
 # Creates the named repository ruleset, or updates it in place when one of that
 # name already exists in the ruleset list. Prints the verb it performed.
 ensure_github_ruleset() {
@@ -324,16 +338,17 @@ ensure_github_collaborator() {
 # default branch and limit writes on protected branches and tags to the
 # repository admin.
 protect_github() {
-  local token repo_json private verb rulesets legacy_id renovate_bypass
+  local token repo_json private verb rulesets legacy_id renovate_bypass default_branch
   local default_ruleset branches_ruleset
   default_ruleset=$(add_renovate_bypass "$GITHUB_RULESET")
-  branches_ruleset=$(add_renovate_bypass "$GITHUB_PROTECTED_BRANCHES_RULESET")
   token=$(gh auth token --hostname github.com 2>/dev/null) ||
     die "github.com: no gh token; run 'gh auth login' first"
   TOKEN=$token
   AUTH_SCHEME=Bearer
 
   repo_json=$(fetch "$GITHUB_API/repos/$OWNER/$REPO")
+  default_branch=$(json_field '.default_branch' "$repo_json")
+  branches_ruleset=$(github_protected_branches_ruleset "$default_branch")
 
   request PATCH "$GITHUB_API/repos/$OWNER/$REPO" "$GITHUB_SETTINGS"
   say "settings: squash-only merges, PR title and commit messages in the squash commit, merged branches deleted"
@@ -359,7 +374,7 @@ protect_github() {
   say "ruleset $RULESET_NAME: $VERB: 1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion"
 
   ensure_github_ruleset_with_renovate "$PROTECTED_BRANCHES_RULESET_NAME" "$branches_ruleset" "$rulesets"
-  say "ruleset $PROTECTED_BRANCHES_RULESET_NAME: $VERB: only the repository admin may create, update or delete the default branch, main, master, develop or release/**"
+  say "ruleset $PROTECTED_BRANCHES_RULESET_NAME: $VERB: only the repository admin may create, update or delete main, master, develop or release/** other than the default branch"
 
   if [ "$renovate_bypass" = 1 ]; then
     say "renovate: pull requests from the app bypass the approval requirement and may merge; direct pushes stay blocked"
@@ -491,11 +506,12 @@ dry_run_github_ruleset() {
 # --dry-run resolves no credentials: public reads shape the output, everything
 # else is printed, and the report says where a live run would know better.
 dry_run_github() {
-  local repo_json private rulesets rulesets_known legacy_id default_ruleset branches_ruleset
+  local repo_json private rulesets rulesets_known legacy_id default_ruleset branches_ruleset default_branch
   default_ruleset=$(add_renovate_bypass "$GITHUB_RULESET")
-  branches_ruleset=$(add_renovate_bypass "$GITHUB_PROTECTED_BRANCHES_RULESET")
   repo_json=$(probe "$GITHUB_API/repos/$OWNER/$REPO")
   private=$(json_field '.private' "$repo_json")
+  default_branch=$(json_field '.default_branch' "$repo_json")
+  branches_ruleset=$(github_protected_branches_ruleset "$default_branch")
   if [ "$private" = null ]; then
     say "warning: cannot read the repository without credentials; assuming public"
   fi
@@ -541,7 +557,7 @@ dry_run_github() {
     "1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion, Renovate PRs exempt when installed"
 
   dry_run_github_ruleset "$PROTECTED_BRANCHES_RULESET_NAME" "$branches_ruleset" "$rulesets" \
-    "only the repository admin may create, update or delete the default branch, main, master, develop or release/**; Renovate PRs exempt when installed"
+    "only the repository admin may create, update or delete main, master, develop or release/** other than the default branch; Renovate PRs exempt when installed"
 
   dry_run_github_ruleset "$PROTECTED_TAGS_RULESET_NAME" "$GITHUB_PROTECTED_TAGS_RULESET" "$rulesets" \
     "only the repository admin may create, update or delete tags"
