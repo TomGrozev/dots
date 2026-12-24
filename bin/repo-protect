@@ -148,27 +148,33 @@ curl_auth() {
   fi
 }
 
-# One request a real run sends. In --dry-run it is printed, never sent.
-request() {
+# Sends a request and sets HTTP_STATUS and REPLY, without dying on an HTTP
+# error, so a caller can retry a request GitHub rejected.
+request_raw() {
   local method=$1 url=$2 body=${3-}
   local -a args=(-sS -X "$method" -H 'Accept: application/json')
   if [ -n "$body" ]; then
     args+=(-H 'Content-Type: application/json' --data-binary "$body")
   fi
+  local response
+  if ! response=$(curl_auth "${args[@]}" -w '\n%{http_code}' "$url"); then
+    die "$method $url: request failed"
+  fi
+  HTTP_STATUS=${response##*$'\n'}
+  REPLY=${response%$'\n'*}
+}
+
+# One request a real run sends. In --dry-run it is printed, never sent.
+request() {
+  local method=$1 url=$2 body=${3-}
   if [ "$DRY_RUN" = 1 ]; then
     print_request "$method" "$url" "$body"
     return 0
   fi
-
-  local response status
-  if ! response=$(curl_auth "${args[@]}" -w '\n%{http_code}' "$url"); then
-    die "$method $url: request failed"
-  fi
-  status=${response##*$'\n'}
-  response=${response%$'\n'*}
-  case $status in
+  request_raw "$method" "$url" "$body"
+  case $HTTP_STATUS in
   2*) ;;
-  *) die "$method $url: HTTP $status: $response" ;;
+  *) die "$method $url: HTTP $HTTP_STATUS: $REPLY" ;;
   esac
 }
 
@@ -185,12 +191,6 @@ fetch() {
   2*) printf '%s\n' "$response" ;;
   *) die "GET $1: HTTP $status: $response" ;;
   esac
-}
-
-# A read that returns nothing instead of dying when the request fails.
-fetch_optional() {
-  local -a args=(-sS -f -H 'Accept: application/json')
-  curl_auth "${args[@]}" "$1" 2>/dev/null || true
 }
 
 # A credential-free read for --dry-run. Fails quietly: the output then says so.
@@ -214,41 +214,6 @@ github_ruleset_id() {
   jq -r --arg name "$1" '[.[] | select(.name == $name) | .id] | first // empty' <<<"$2"
 }
 
-# True when the target repository is in the Renovate installation's repository
-# list. Fetches every page, since a large installation spans several.
-github_renovate_has_repo() {
-  local id=$1 page=1 repositories
-  while :; do
-    repositories=$(fetch_optional "$GITHUB_API/user/installations/$id/repositories?per_page=100&page=$page")
-    [ -n "$repositories" ] || return 1
-    if jq -e --arg slug "$SLUG" \
-      '[.repositories[]? | select(.full_name == $slug)] | length > 0' \
-      >/dev/null 2>&1 <<<"$repositories"; then
-      return 0
-    fi
-    [ "$(jq -r '.repositories | length' <<<"$repositories" 2>/dev/null)" = 100 ] || return 1
-    page=$((page + 1))
-  done
-}
-
-# True when the Renovate GitHub App is installed on the target repository.
-# GitHub rejects an app as a bypass actor when the app has no access to the
-# repository, so the rulesets include it only when this returns true.
-github_renovate_installed() {
-  local page=1 body id
-  while :; do
-    body=$(fetch_optional "$GITHUB_API/user/installations?per_page=100&page=$page")
-    [ -n "$body" ] || return 1
-    while read -r id; do
-      [ -n "$id" ] || continue
-      github_renovate_has_repo "$id" && return 0
-    done < <(jq -r --argjson app "$RENOVATE_GITHUB_APP_ID" \
-      '.installations[]? | select(.app_id == $app) | .id' <<<"$body" 2>/dev/null)
-    [ "$(jq -r '.installations | length' <<<"$body" 2>/dev/null)" = 100 ] || return 1
-    page=$((page + 1))
-  done
-}
-
 # Adds the Renovate app to a ruleset as a bypass actor that may bypass rules
 # only on pull requests, so it can merge its own PRs but cannot push directly.
 add_renovate_bypass() {
@@ -269,6 +234,44 @@ ensure_github_ruleset() {
     request POST "$GITHUB_API/repos/$OWNER/$REPO/rulesets" "$body"
     printf 'created\n'
   fi
+}
+
+# Creates or updates the named ruleset with the Renovate bypass actor included.
+# GitHub rejects that actor with 422 when the Renovate app is not installed on
+# the repository, so on that error the request is retried without the actor.
+# Sets VERB to the action taken and RENOVATE_BYPASS to 1 when the actor stayed.
+ensure_github_ruleset_with_renovate() {
+  local name=$1 body=$2 rulesets=$3 id method url
+  id=$(github_ruleset_id "$name" "$rulesets")
+  if [ -n "$id" ]; then
+    VERB=updated
+    method=PUT
+    url=$GITHUB_API/repos/$OWNER/$REPO/rulesets/$id
+  else
+    VERB=created
+    method=POST
+    url=$GITHUB_API/repos/$OWNER/$REPO/rulesets
+  fi
+  request_raw "$method" "$url" "$body"
+  case $HTTP_STATUS in
+  2*)
+    RENOVATE_BYPASS=1
+    return 0
+    ;;
+  422)
+    case $REPLY in
+    *"ruleset source or owner organization"* | *"Invalid bypass actor"*)
+      body=$(jq -c --argjson app "$RENOVATE_GITHUB_APP_ID" \
+        '.bypass_actors |= map(select((.actor_type == "Integration" and .actor_id == $app) | not))' \
+        <<<"$body")
+      request "$method" "$url" "$body"
+      RENOVATE_BYPASS=0
+      return 0
+      ;;
+    esac
+    ;;
+  esac
+  die "$method $url: HTTP $HTTP_STATUS: $REPLY"
 }
 
 # Names every ruleset this script does not manage, on one line, so the owner
@@ -321,10 +324,10 @@ ensure_github_collaborator() {
 # default branch and limit writes on protected branches and tags to the
 # repository admin.
 protect_github() {
-  local token repo_json private verb rulesets legacy_id
+  local token repo_json private verb rulesets legacy_id renovate_bypass
   local default_ruleset branches_ruleset
-  default_ruleset=$GITHUB_RULESET
-  branches_ruleset=$GITHUB_PROTECTED_BRANCHES_RULESET
+  default_ruleset=$(add_renovate_bypass "$GITHUB_RULESET")
+  branches_ruleset=$(add_renovate_bypass "$GITHUB_PROTECTED_BRANCHES_RULESET")
   token=$(gh auth token --hostname github.com 2>/dev/null) ||
     die "github.com: no gh token; run 'gh auth login' first"
   TOKEN=$token
@@ -351,19 +354,18 @@ protect_github() {
     say "ruleset $LEGACY_RULESET_NAME: deleted"
   fi
 
-  if github_renovate_installed; then
-    default_ruleset=$(add_renovate_bypass "$GITHUB_RULESET")
-    branches_ruleset=$(add_renovate_bypass "$GITHUB_PROTECTED_BRANCHES_RULESET")
-    say "renovate: app installed, its pull requests may bypass the approval requirement and merge; direct pushes stay blocked"
+  ensure_github_ruleset_with_renovate "$RULESET_NAME" "$default_ruleset" "$rulesets"
+  renovate_bypass=$RENOVATE_BYPASS
+  say "ruleset $RULESET_NAME: $VERB: 1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion"
+
+  ensure_github_ruleset_with_renovate "$PROTECTED_BRANCHES_RULESET_NAME" "$branches_ruleset" "$rulesets"
+  say "ruleset $PROTECTED_BRANCHES_RULESET_NAME: $VERB: only the repository admin may create, update or delete the default branch, main, master, develop or release/**"
+
+  if [ "$renovate_bypass" = 1 ]; then
+    say "renovate: pull requests from the app bypass the approval requirement and may merge; direct pushes stay blocked"
   else
-    say "renovate: app not installed on the repository, so no bypass actor is added"
+    say "renovate: app not installed on the repository, so no bypass actor was added"
   fi
-
-  verb=$(ensure_github_ruleset "$RULESET_NAME" "$default_ruleset" "$rulesets")
-  say "ruleset $RULESET_NAME: $verb: 1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion"
-
-  verb=$(ensure_github_ruleset "$PROTECTED_BRANCHES_RULESET_NAME" "$branches_ruleset" "$rulesets")
-  say "ruleset $PROTECTED_BRANCHES_RULESET_NAME: $verb: only the repository admin may create, update or delete the default branch, main, master, develop or release/**"
 
   verb=$(ensure_github_ruleset "$PROTECTED_TAGS_RULESET_NAME" "$GITHUB_PROTECTED_TAGS_RULESET" "$rulesets")
   say "ruleset $PROTECTED_TAGS_RULESET_NAME: $verb: only the repository admin may create, update or delete tags"
@@ -489,7 +491,9 @@ dry_run_github_ruleset() {
 # --dry-run resolves no credentials: public reads shape the output, everything
 # else is printed, and the report says where a live run would know better.
 dry_run_github() {
-  local repo_json private rulesets rulesets_known legacy_id
+  local repo_json private rulesets rulesets_known legacy_id default_ruleset branches_ruleset
+  default_ruleset=$(add_renovate_bypass "$GITHUB_RULESET")
+  branches_ruleset=$(add_renovate_bypass "$GITHUB_PROTECTED_BRANCHES_RULESET")
   repo_json=$(probe "$GITHUB_API/repos/$OWNER/$REPO")
   private=$(json_field '.private' "$repo_json")
   if [ "$private" = null ]; then
@@ -532,12 +536,12 @@ dry_run_github() {
     say "ruleset $LEGACY_RULESET_NAME: would delete when present"
   fi
 
-  say "renovate: live run adds the app as a pull-request-only bypass actor when it is installed on the repository; direct pushes stay blocked"
-  dry_run_github_ruleset "$RULESET_NAME" "$GITHUB_RULESET" "$rulesets" \
-    "1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion"
+  say "renovate: adds the app as a pull-request-only bypass actor; a live run retries without it when GitHub says the app is not installed; direct pushes stay blocked"
+  dry_run_github_ruleset "$RULESET_NAME" "$default_ruleset" "$rulesets" \
+    "1 approval, last push approved, stale reviews dismissed, squash merges only, no force-push or deletion, Renovate PRs exempt when installed"
 
-  dry_run_github_ruleset "$PROTECTED_BRANCHES_RULESET_NAME" "$GITHUB_PROTECTED_BRANCHES_RULESET" "$rulesets" \
-    "only the repository admin may create, update or delete the default branch, main, master, develop or release/**"
+  dry_run_github_ruleset "$PROTECTED_BRANCHES_RULESET_NAME" "$branches_ruleset" "$rulesets" \
+    "only the repository admin may create, update or delete the default branch, main, master, develop or release/**; Renovate PRs exempt when installed"
 
   dry_run_github_ruleset "$PROTECTED_TAGS_RULESET_NAME" "$GITHUB_PROTECTED_TAGS_RULESET" "$rulesets" \
     "only the repository admin may create, update or delete tags"
