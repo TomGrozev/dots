@@ -75,3 +75,12 @@ defp aliases do
   ]
 end
 ```
+
+**Commit hook**: the `git_hooks` package installs on `mix deps.compile` (`{:git_hooks, "~> 0.9", only: [:dev], runtime: false}`); its config is tracked in `config/config.exs`:
+
+```elixir
+config :git_hooks,
+  hooks: [pre_commit: [tasks: [{:cmd, "mix precommit"}]]]
+```
+
+That gives a clone hooks once its deps are compiled, with no per-clone command. A repo that does not want the dependency uses the `.githooks/pre-commit` + `core.hooksPath` layout from `onboard`.

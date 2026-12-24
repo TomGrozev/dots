@@ -60,7 +60,10 @@ One repo-owned command, recorded in the agent file's `## Checks` section. Idioma
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
-    "precommit": "npm run typecheck && npm run lint && npm test"
+    "precommit": "npm run typecheck && npm run lint && npm test",
+    "prepare": "git config core.hooksPath .githooks || true"
   }
 }
 ```
+
+**Commit hook**: track `.githooks/pre-commit` (executable sh script running `npm run precommit`, or the repo's package manager) and keep the `prepare` script above, so every install (npm, pnpm) activates the hook with no dependency. When the repo already uses husky, use it and keep the hook in `.husky/pre-commit`.
