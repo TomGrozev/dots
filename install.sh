@@ -717,7 +717,7 @@ if [ "$DOTS_MODE" != "agent-pod" ]; then
   echo ""
   echo "Creating .config symlinks..."
 
-  config_dirs=(btop ghostty nvim rex yazi mise)
+  config_dirs=(btop ghostty nvim rex yazi mise git)
 
   # The Polar Hyprland desktop configs belong to the owner's Linux host; the
   # desktop flag is independent of $DISPLAY so dots-update over SSH links them.

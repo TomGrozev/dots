@@ -1,0 +1,8 @@
+#!/bin/sh
+# Copied by git into every new clone on a machine with these dotfiles (see
+# init.templateDir in .gitconfig). It runs the repository's tracked
+# .githooks/pre-commit when there is one; repositories without it pass.
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+hook="$root/.githooks/pre-commit"
+[ -f "$hook" ] || exit 0
+exec sh "$hook" "$@"
