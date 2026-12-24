@@ -180,7 +180,10 @@ command -v fzf >/dev/null 2>&1 && source <(fzf --zsh)
 # taskwarrior package in the same repo. Upstream docs and CI use `task`, so
 # expose the upstream name here. Interactive shells only: scripts and git hooks
 # see no aliases, so those must call `go-task` or resolve it themselves.
-alias task='go-task'
+# On macOS Homebrew installs the binary as `task`; leave it alone.
+if [[ -r /etc/os-release ]] && grep -Eq '^ID=arch$|^ID_LIKE=.*arch' /etc/os-release; then
+  alias task='go-task'
+fi
 
 # zsh-syntax-highlighting must be sourced last so it sees every final widget.
 _syntax_highlighting="${ZSH_CUSTOM:-$ZSH/custom}/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
