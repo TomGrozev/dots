@@ -224,13 +224,14 @@ add_renovate_bypass() {
     <<<"$1"
 }
 
-# The protected-branches ruleset for a repository, excluding its default
-# branch. An empty or unknown default branch leaves the include list as is.
+# The protected-branches ruleset for a repository, dropping its default branch
+# from the include list: GitHub rejects the same pattern in include and
+# exclude. An empty or unknown default branch leaves the include list as is.
 github_protected_branches_ruleset() {
   local default_branch=${1-} body=$GITHUB_PROTECTED_BRANCHES_RULESET
   if [ -n "$default_branch" ] && [ "$default_branch" != null ]; then
     body=$(jq -c --arg ref "refs/heads/$default_branch" \
-      '.conditions.ref_name.exclude = [$ref]' <<<"$body")
+      '.conditions.ref_name.include |= map(select(. != $ref))' <<<"$body")
   fi
   add_renovate_bypass "$body"
 }
