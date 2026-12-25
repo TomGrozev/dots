@@ -7,10 +7,15 @@
 // so they pile up across days.
 //
 // `omp worktree clear` is the harness's own reaper, so we delegate to it rather
-// than reimplementing the ownership check: it removes only entries whose owner
-// `.omp-isolation-owner.json` no longer names a live omp process (pid + start
-// token), and it protects live PR-checkout worktrees. `--all` would remove
-// those too, so we never pass it.
+// than reimplementing the ownership check (`.omp-isolation-owner.json`, pid +
+// start token). It also removes every other entry it calls orphaned: a plain
+// `git clone`, or a worktree whose parent repo moved, with any unpushed work.
+// It takes no path or kind filter, so we list first and skip the whole sweep
+// while such an entry exists. `--all` would remove live worktrees too, so we
+// never pass it.
+//
+// ponytail: an entry created between the list and the clear is still removed.
+// Closing that gap needs a kind filter on `omp worktree clear`.
 //
 // We sweep at session start (mops up after sessions that already died) and,
 // throttled, on each turn (so a long-lived session also reaps siblings that die
@@ -24,7 +29,22 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent"
 
 const DEFAULT_INTERVAL_MS = 60 * 60_000
-const CLEAR_TIMEOUT_MS = 20_000
+const OMP_TIMEOUT_MS = 20_000
+const DISPOSABLE_KINDS = new Set<unknown>(["task-isolation", "empty"])
+
+/** Splits the orphans in `omp worktree list --json` by whether a sweep may delete them. */
+function sortOrphans(json: string): { disposable: number; keep: string[] } {
+	const entries: unknown = JSON.parse(json)
+	if (!Array.isArray(entries)) throw new Error("`omp worktree list --json` did not return an array")
+	let disposable = 0
+	const keep: string[] = []
+	for (const entry of entries as unknown[]) {
+		if (entry === null || typeof entry !== "object" || !("orphanReason" in entry) || !entry.orphanReason) continue
+		if ("kind" in entry && DISPOSABLE_KINDS.has(entry.kind)) disposable++
+		else keep.push("path" in entry ? String(entry.path) : "an unnamed entry")
+	}
+	return { disposable, keep }
+}
 
 export default function (pi: ExtensionAPI) {
 	if (process.env.WORKTREE_GC_DISABLED === "1") return
@@ -39,7 +59,22 @@ export default function (pi: ExtensionAPI) {
 		running = true
 		lastSweep = Date.now()
 		try {
-			const res = await pi.exec("omp", ["worktree", "clear", "--json"], { timeout: CLEAR_TIMEOUT_MS })
+			const list = await pi.exec("omp", ["worktree", "list", "--json"], { timeout: OMP_TIMEOUT_MS })
+			if (list.code !== 0) {
+				console.warn(`[worktree-gc] list exited ${list.code}: ${(list.stderr ?? "").trim()}`)
+				return
+			}
+			const { disposable, keep } = sortOrphans(list.stdout)
+			if (keep.length > 0) {
+				ctx.ui.notify(
+					`worktree-gc: cleanup skipped, because it would also delete ${keep.join(", ")}. Move or delete it to resume cleanup.`,
+					"warning",
+				)
+				return
+			}
+			if (disposable === 0) return
+
+			const res = await pi.exec("omp", ["worktree", "clear", "--json"], { timeout: OMP_TIMEOUT_MS })
 			if (res.code !== 0) {
 				console.warn(`[worktree-gc] clear exited ${res.code}: ${(res.stderr ?? "").trim()}`)
 				return
