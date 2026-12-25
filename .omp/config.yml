@@ -1,12 +1,16 @@
 modelRoles:
-  slow: anthropic/claude-opus-5-5:auto
-  plan: anthropic/claude-opus-5-5:auto
+  # Opus 5.6 runs at a fixed medium, not `auto`, which can pick a higher level.
+  # Medium is Anthropic's default, and high adds 2 points for about 30% more
+  # output tokens (Artificial Analysis Intelligence Index, 59 to 61). Raise it
+  # per session for a hard problem. (2026-12-25)
+  slow: anthropic/claude-opus-5-6:medium
+  plan: anthropic/claude-opus-5-6:medium
   task: neuralwatt/deepseek-v4.1-flash:auto
   smol: neuralwatt/deepseek-v4.1-flash:low
   tiny: neuralwatt/qwen4-35b:off
   writer: neuralwatt/glm-5.3-flash:low
-  review: anthropic/claude-opus-5-5:medium
-  designer: anthropic/claude-opus-5-5:auto
+  review: anthropic/claude-opus-5-6:medium
+  designer: anthropic/claude-opus-5-6:medium
   commit: neuralwatt/qwen4-35b:off
   advisor: neuralwatt/glm-5.3-flash:low
   vision: neuralwatt/qwen4-35b:off
@@ -79,13 +83,17 @@ task:
     reviewer: "@review"
   eager: always
   structured: true
-  # implement-spec runs main → ticket lead → seam worker, so a lead must be
-  # allowed one more generation. omp 19.4 lowered the default to 1, which
-  # stops the lead from spawning its seams.
+  # Main → lead → slice worker (AGENTS.md § Delegation; implement-spec's ticket
+  # leads), so a lead must be allowed one more generation. omp 19.4 lowered the
+  # default to 1, which stops the lead from spawning.
   maxRecursionDepth: 2
   enableEffort: true
   maxEffort: medium
   showResolvedModelBadge: true
+  # Warns at 60 requests, stops at 90. Oversized briefs hit it; the fix is a
+  # smaller slice (RULES.global.md), not a higher number. In 273 subagent
+  # transcripts, 77% of first runs past 60 requests compacted, against 14% of
+  # those at 30 to 59. (2026-12-25)
   softRequestBudget: 60
 dev:
   autoqa: false
@@ -611,6 +619,14 @@ lsp:
   formatOnWrite: true
   diagnosticsOnWrite: false
 compaction:
+  # 160k stays although the models take 1M. We found no published result for
+  # Opus 5.6 between 160k and 400k, and Anthropic's own compaction defaults to
+  # 150k. Short contexts cost frontier models little accuracy
+  # (arXiv:2611.05306). What compaction loses is the agent's own past: agents
+  # answered 22-35% of questions about earlier work from the compacted context,
+  # and 81-94% with a searchable record (arXiv:2611.39334).
+  # experimentalContextManagement gives them that record and a notebook.
+  # (2026-12-25)
   thresholdTokens: 160000
   idleThresholdTokens: 100000
   experimentalContextManagement: true
