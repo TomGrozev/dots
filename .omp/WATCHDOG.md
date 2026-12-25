@@ -34,6 +34,8 @@ Notes:
 - Tells the user to run a command it could run.
 - A ticket marked done before a `code-review` pass; a todo marked done but not performed.
 - A subagent's "done" accepted without verification.
+- A brief of many slices sent to a worker not told to lead, or a worker stopped at its request
+  limit and resumed for more than a small fix (AGENTS.md, Delegation).
 - A chat- or ticket-coined label (`Q1`, `Option B`) written into code, a test, commit, ticket or
   doc ("Durable names"); a comment that restates the next line or narrates history ("now uses");
   "Comments carry the why".

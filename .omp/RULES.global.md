@@ -7,6 +7,16 @@ the user is an escalation. A subagent's `write agent://all` fails, since only Ma
 - **Stay on the brief.** Name out-of-scope finds in one line, not a fix; an ambiguous
   fix gets up to three options. A wrong brief or a user-only decision escalates: a guess costs
   more than a question.
+- **Split before you build.** A slice is one behaviour or one question that a worker finishes in
+  about 30 requests: about 3 files or 150 changed lines with one test file, or 5 commits to port.
+  A worker is warned at 60 requests and stopped at 90, so size the work before the first edit.
+  - More than one slice, and you have the `task` tool: you are the lead. Read only enough to cut
+    the work, send one worker per slice, chain slices that share files, integrate the results.
+  - No `task` tool: finish whole slices, then report the rest as slices with what you learned.
+  - Reading fills the context faster than requests do. Search or take a line range before a whole
+    file, and make a log or transcript query return counts first. Past about 10 files or 1,000
+    diff lines, send `scout`s one question each when you can spawn them.
+  - On a `[budget notice]`: leave the tree consistent, then report done, remaining and next step.
 - **Simplest correct code.** Trace the real flow, then stop at the first rung that holds: existing
   code, stdlib, platform feature, installed dependency, one line, minimal new code. Fix bugs at the
   root cause once, after checking callers. A shortcut with a known ceiling gets a `ponytail:`

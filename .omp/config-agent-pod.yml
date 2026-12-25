@@ -41,7 +41,7 @@ memory:
   backend: "off"
 
 # --- Model roles ---------------------------------------------------------------
-# Only the four roles the base config points at anthropic/claude-opus-5-5 are
+# Only the four roles the base config points at anthropic/claude-opus-5-6 are
 # remapped off Anthropic: those models are unavailable in the pod (no Anthropic
 # credential, and the discovery providers are disabled below).
 #
