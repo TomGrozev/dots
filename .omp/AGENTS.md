@@ -24,7 +24,7 @@ line are yours; workers do bounded legwork and see only their brief.
 | 1 file or 1 search answers it | do it yourself |
 | 2+ independent reads or searches | one message with all the calls |
 | unknown area, 3+ files, a URL, a log | one `scout` batch |
-| change over ~30 lines or 2+ files | one `task` brief per slice |
+| change over ~30 lines or 2+ files | one `task` brief per slice; a single slice still goes to one worker, not you |
 | tool blocked with a named replacement | make the next call with that tool |
 
 Read and search files with `read`, `find`, `grep` and `glob`; bash runs commands.
@@ -37,10 +37,10 @@ Size every brief to one slice (Agent Rules, **Split before you build**). "Implem
 - **Send a lead** when cutting needs reading you have not done: one `task` worker per ticket or
   area, its brief saying "You are the lead: cut this into slices and dispatch them". Its workers
   are the last generation and cannot spawn.
-- **Start a fresh worker** for what a stopped or finished one left. Brief it with the old
-  worker's `agent://<id>` report, the worktree and the remaining slices only. Resume the old one
-  (`write agent://<id>`) for an answer or a fix of a few requests: it starts with its old context
-  still loaded, so a longer job compacts.
+- **Start fresh workers**, one per remaining slice, for what a stopped or finished one left. Brief
+  each with the old worker's `agent://<id>` report, the worktree and its slice only. Resume the old
+  one (`write agent://<id>`) for an answer or a fix of a few requests: it starts with its old
+  context still loaded, so a longer job compacts.
 
 Roster, by need:
 - docs → `docs-writer`
