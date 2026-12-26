@@ -1655,6 +1655,7 @@ done
 agent_rw_dirs+=(
   "$home_dir/.omp/run/session-owners"
   "$home_dir/.omp/run/mnemopi"
+  "$home_dir/.omp/run/codebase-memory-mcp"
   "$home_dir/.omp/run/daemon/modules/mcp"
   "$home_dir/.config/r3"
   "$agent_cache_dir"
@@ -1662,6 +1663,15 @@ agent_rw_dirs+=(
   "$home_dir/.cache/omp"
   "$home_dir/.cache/codebase-memory-mcp"
 )
+# codebase-memory-mcp keeps its daemon socket, locks and identity under
+# CBM_RUNTIME_DIR (set in .omp/mcp.json to this directory). Its default
+# /private/tmp/cbm-daemon-<uid> lies outside every writable rule and its socket
+# is denied by the Seatbelt unix-socket rule, so it must exist before the mode
+# rules are built. A short path under ~/.omp/run also fits macOS's 104-byte
+# sun_path limit for the daemon socket.
+if [ -z "${OMP_SANDBOX_PRINT:-}" ]; then
+  mkdir -p "$home_dir/.omp/run/codebase-memory-mcp" 2>/dev/null || true
+fi
 for _f in "${omp_agent_rw_files[@]}"; do
   agent_rw_files+=("$omp_agent_dir/$_f")
 done
@@ -3147,7 +3157,8 @@ PERL
     # system resolver/log sockets. General TCP/UDP stays allowed: omp needs it.
     add_rule '(deny network-outbound (remote unix-socket))'
     for p in "$seatbelt_tmp" "$gpg_home" \
-      "$home_dir/.omp/run/session-owners" "$home_dir/.omp/run/mnemopi"; do
+      "$home_dir/.omp/run/session-owners" "$home_dir/.omp/run/mnemopi" \
+      "$home_dir/.omp/run/codebase-memory-mcp"; do
       sbpl_quote "$p"
       add_rule '(allow network-outbound (remote unix-socket (subpath %s)))' "$sbpl_lit"
     done
