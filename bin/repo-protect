@@ -33,6 +33,7 @@ RENOVATE_GITHUB_APP_ID=2740
 RULESET_NAME=default-branch
 PROTECTED_BRANCHES_RULESET_NAME=protected-branches
 PROTECTED_TAGS_RULESET_NAME=protected-tags
+TAG_CREATION_RULESET_NAME=tag-creation
 LEGACY_RULESET_NAME=agent-branches
 
 # The owner keeps an escape hatch: on GitHub the ruleset bypasses the repository
@@ -51,9 +52,17 @@ GITHUB_RULESET='{"name":"default-branch","target":"branch","enforcement":"active
 # the repository admin and bypasses the ruleset "always", so a web-UI squash
 # merge or an emergency push is unaffected.
 GITHUB_PROTECTED_BRANCHES_RULESET='{"name":"protected-branches","target":"branch","enforcement":"active","conditions":{"ref_name":{"include":["refs/heads/main","refs/heads/master","refs/heads/develop","refs/heads/release/**"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}]}'
-# Protected tags: no tag can be created, moved or deleted without bypass
-# permission, so the agent cannot publish or rewrite a release tag.
-GITHUB_PROTECTED_TAGS_RULESET='{"name":"protected-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["~ALL"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}]}'
+# Protected tags: only the repository admin may move or delete a tag, so an
+# existing release tag keeps pointing at the commit it was cut from. Creation
+# is a separate ruleset because GitHub Actions needs to create release tags
+# from CI; letting it bypass this one would also let workflows move or delete
+# existing tags.
+GITHUB_PROTECTED_TAGS_RULESET='{"name":"protected-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["~ALL"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}],"rules":[{"type":"update"},{"type":"deletion"}]}'
+# Tag creation: the repository admin and GitHub Actions (app id 15368) may
+# create tags. The Actions bypass is needed by release workflows that push a
+# tag with GITHUB_TOKEN. It cannot update or delete a tag because that rule
+# lives in protected-tags, which does not bypass Actions.
+GITHUB_TAG_CREATION_RULESET='{"name":"tag-creation","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["~ALL"],"exclude":[]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"},{"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}],"rules":[{"type":"creation"}]}'
 
 FORGEJO_REPO_EDIT='{"allow_merge_commits":false,"allow_rebase":false,"allow_rebase_explicit":false,"allow_rebase_update":false,"allow_squash_merge":true,"allow_fast_forward_only_merge":false,"allow_manual_merge":false,"default_merge_style":"squash","default_delete_branch_after_merge":true}'
 # branch_name is only accepted on create; Forgejo deprecated it for edits.
@@ -293,7 +302,7 @@ ensure_github_ruleset_with_renovate() {
 report_other_github_rulesets() {
   local others
   others=$(jq -r --argjson managed \
-    '["default-branch","protected-branches","protected-tags","agent-branches"]' \
+    '["default-branch","protected-branches","protected-tags","tag-creation","agent-branches"]' \
     '[.[] | select(.name as $n | ($managed | index($n)) | not) | .name] | join(", ")' <<<"$1")
   if [ -n "$others" ]; then
     say "rulesets left alone: $others"
@@ -382,8 +391,13 @@ protect_github() {
     say "renovate: app not installed on the repository, so no bypass actor was added"
   fi
 
+  # Create the creation ruleset first so tag creation stays restricted while
+  # the existing protected-tags ruleset is narrowed to update and deletion.
+  verb=$(ensure_github_ruleset "$TAG_CREATION_RULESET_NAME" "$GITHUB_TAG_CREATION_RULESET" "$rulesets")
+  say "ruleset $TAG_CREATION_RULESET_NAME: $verb: the repository admin and GitHub Actions may create tags"
+
   verb=$(ensure_github_ruleset "$PROTECTED_TAGS_RULESET_NAME" "$GITHUB_PROTECTED_TAGS_RULESET" "$rulesets")
-  say "ruleset $PROTECTED_TAGS_RULESET_NAME: $verb: only the repository admin may create, update or delete tags"
+  say "ruleset $PROTECTED_TAGS_RULESET_NAME: $verb: only the repository admin may update or delete tags"
 
   report_other_github_rulesets "$rulesets"
 }
@@ -559,8 +573,11 @@ dry_run_github() {
   dry_run_github_ruleset "$PROTECTED_BRANCHES_RULESET_NAME" "$branches_ruleset" "$rulesets" \
     "only the repository admin may create, update or delete main, master, develop or release/** other than the default branch; Renovate PRs exempt when installed"
 
+  dry_run_github_ruleset "$TAG_CREATION_RULESET_NAME" "$GITHUB_TAG_CREATION_RULESET" "$rulesets" \
+    "the repository admin and GitHub Actions may create tags"
+
   dry_run_github_ruleset "$PROTECTED_TAGS_RULESET_NAME" "$GITHUB_PROTECTED_TAGS_RULESET" "$rulesets" \
-    "only the repository admin may create, update or delete tags"
+    "only the repository admin may update or delete tags"
 
   if [ "$rulesets_known" = 1 ]; then
     report_other_github_rulesets "$rulesets"
