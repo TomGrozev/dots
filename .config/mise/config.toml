@@ -11,6 +11,10 @@ lockfile_platforms = ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64"]
 # Install only versions pinned in mise.lock: re-runs stay offline and never
 # rewrite the committed lockfile.
 locked = true
+# Enforce locked mode only for the tools in this global config. Tools in a
+# project's .tool-versions are never locked by mise, so enforcing locked mode
+# there breaks tool resolution for projects pinning other versions.
+locked_scopes = ["global"]
 
 [tools]
 erlang = "29.2"

@@ -20,7 +20,7 @@ _lookup_key() {
   secret-tool lookup service "$1" 2>/dev/null
 }
 
-if [[ "$(uname)" == "Darwin" ]]; then
+if [[ "$OSTYPE" == darwin* ]]; then
   key=$(security find-generic-password -s anthropic-oauth-token -w 2>/dev/null) &&
     export ANTHROPIC_OAUTH_TOKEN="$key"
   key=$(security find-generic-password -s neuralwatt-api-key -w 2>/dev/null) &&
@@ -114,6 +114,11 @@ for _p in zsh-you-should-use zsh-bat fzf-tab; do
 done
 unset _p
 
+# Homebrew's zsh completion dirs are owned by admin:admin, not root or this
+# user, so compaudit flags them on every startup and prints a warning that
+# breaks p10k's instant prompt. They are not group/other writable, so the
+# permission check is not protecting against anything here; skip it.
+ZSH_DISABLE_COMPFIX=true
 source $ZSH/oh-my-zsh.sh
 
 # User configuration
@@ -134,7 +139,7 @@ export FZF_DEFAULT_COMMAND='fd --type file --follow --hidden --exclude .git --co
 export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
 export FZF_DEFAULT_OPTS="--ansi"
 
-export GPG_TTY=$(tty)
+export GPG_TTY=$TTY
 # Over SSH the gpg-agent socket is the forwarded "extra" socket, which runs in
 # restricted mode and rejects updatestartuptty; keep the forwarded SSH agent too.
 if [[ -z $SSH_CONNECTION ]]; then
@@ -171,8 +176,14 @@ function y() {
 
 eval "$(zoxide init zsh)"
 
-# mise manages tool versions and pinned release binaries.
-command -v mise >/dev/null 2>&1 && eval "$(mise activate zsh)"
+# mise manages tool versions and pinned release binaries. Put the shims
+# directory on PATH directly instead of running `eval "$(mise activate zsh)"`:
+# activation forks mise in every shell and hook-env on prompts/cd. Shims still
+# resolve the right version when a tool runs; project `[env]` settings are only
+# loaded for tools launched through shims, not exported into the shell.
+_mise_shims="${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims"
+[[ -d "$_mise_shims" ]] && export PATH="$_mise_shims:$PATH"
+unset _mise_shims
 
 command -v fzf >/dev/null 2>&1 && source <(fzf --zsh)
 
