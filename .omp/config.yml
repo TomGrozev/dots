@@ -351,10 +351,15 @@ bash:
     - match: "* >> /etc/*"
       approval: prompt
     # A push to a feat/<topic> or fix/<topic> branch is the workflow's own
-    # step, so it does not prompt. Forced, deleted, pruned, tag, all/mirror and
-    # refspec pushes still do; the push-guard hook and forge rulesets refuse
-    # protected refs regardless. Only '*' wildcards exist, so these guards come
-    # before the allow patterns.
+    # step, so it falls through to the blanket allow. Only destructive push
+    # forms and protected refs ask here; the push-guard hook and forge rulesets
+    # refuse protected refs, tags and deletions regardless. Do not add a
+    # blanket "*git push*" prompt or feat/fix allow rules: omp applies an allow
+    # rule only to a simple command (never `cd ... && git push` or
+    # `git push ... | tail`), and a prompt glob matches the whole command or
+    # any segment, so the old "*git *push*:*" guard also fired on a chained
+    # `gh pr create --title "fix(scope): ..."`. Match the protected ref next to
+    # its source or after a refspec colon so PR arguments cannot match it.
     - match: "*git *push*--force*"
       approval: prompt
     - match: "*git *push* -f*"
@@ -371,29 +376,23 @@ bash:
       approval: prompt
     - match: "*git *push*--mirror*"
       approval: prompt
-    - match: "*git *push*:*"
+    - match: "*git *push* :*"
       approval: prompt
-    - match: "*git push origin feat/*"
-      approval: allow
-    - match: "*git push origin fix/*"
-      approval: allow
-    - match: "*git push -u origin feat/*"
-      approval: allow
-    - match: "*git push -u origin fix/*"
-      approval: allow
-    - match: "*git push --set-upstream origin feat/*"
-      approval: allow
-    - match: "*git push --set-upstream origin fix/*"
-      approval: allow
-    # `git -C repo push` and `git -c k=v push`, which the plain forms miss.
-    - match: "*git -*push*origin feat/*"
-      approval: allow
-    - match: "*git -*push*origin fix/*"
-      approval: allow
-    - match: "*git push*"
+    - match: "*git *push*origin main*"
       approval: prompt
-    # `git -C repo push` and `git -c k=v push` slip past the pattern above.
-    - match: "*git -* push*"
+    - match: "*git *push*origin master*"
+      approval: prompt
+    - match: "*git *push*origin develop*"
+      approval: prompt
+    - match: "*git *push*origin release/*"
+      approval: prompt
+    - match: "*git *push*:main*"
+      approval: prompt
+    - match: "*git *push*:master*"
+      approval: prompt
+    - match: "*git *push*:develop*"
+      approval: prompt
+    - match: "*git *push*:release/*"
       approval: prompt
     - match: "*git reset --hard*"
       approval: prompt
