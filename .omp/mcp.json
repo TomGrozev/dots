@@ -11,7 +11,7 @@
     },
     "codebase-memory-mcp": {
       "command": "/bin/sh",
-      "args": ["-c", "exec \"$(command -v codebase-memory-mcp || echo \"$HOME/.local/bin/codebase-memory-mcp\")\" \"$@\"", "cbm"],
+      "args": ["-c", "CBM_RUNTIME_DIR=\"${CBM_RUNTIME_DIR:-$HOME/.omp/run/codebase-memory-mcp}\"; export CBM_RUNTIME_DIR; exec \"$(command -v codebase-memory-mcp || echo \"$HOME/.local/bin/codebase-memory-mcp\")\" \"$@\"", "cbm"],
       "enabled": true
     }
   }
