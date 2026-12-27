@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent"
-import worktreeGc from "./worktree-gc"
+import worktreeGc from "../extensions/worktree-gc"
 
 let root: string | undefined
 
