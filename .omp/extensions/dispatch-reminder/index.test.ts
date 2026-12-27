@@ -42,7 +42,7 @@ test("ignores coordination tools and calls made inside an eval cell", () => {
 	expect(s.run(15)).toEqual([15])
 })
 
-test("stays silent in a subagent and where there is no task tool", () => {
-	expect(session({ kind: "sub" }).run(30)).toEqual([])
+test("counts a subagent that can spawn workers and stays silent without a task tool", () => {
+	expect(session({ kind: "sub" }).run(15)).toEqual([15])
 	expect(session({ tools: ["read"] }).run(30)).toEqual([])
 })

@@ -39,5 +39,5 @@ Notes:
 - A chat- or ticket-coined label (`Q1`, `Option B`) written into code, a test, commit, ticket or
   doc ("Durable names"); a comment that restates the next line or narrates history ("now uses");
   "Comments carry the why".
-- The main session doing legwork: more than 15 of its own tool calls on one user message with no
+- A session doing legwork: more than 15 of its own tool calls on one user message with no
   `task` call ("Dispatch first"). Give the count and name the part a worker should have had.

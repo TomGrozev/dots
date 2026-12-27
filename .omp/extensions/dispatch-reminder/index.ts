@@ -1,4 +1,4 @@
-// dispatch-reminder: tell the main session to dispatch when it does the legwork itself.
+// dispatch-reminder: tell a session to dispatch when it does the legwork itself.
 //
 // The "Dispatch first" rule (RULES.global.md) asks the model to count its own
 // tool calls. Work that grows one small step at a time never prompts that
@@ -39,8 +39,8 @@ export default function (pi: ExtensionAPI) {
 	// Fires for `task` and for eval's `agent()`, and not for a rejected `task` call.
 	pi.on("before_subagent_spawn", reset)
 
-	pi.on("tool_result", (event, ctx) => {
-		if (ctx.agent.kind !== "main") return
+	pi.on("tool_result", event => {
+		// A subagent that can spawn workers dispatches too; no task tool means no reminder.
 		// A call made inside an eval cell returns to the cell, not to the context.
 		if (event.parentToolCallId !== undefined || UNCOUNTED[event.toolName]) return
 
