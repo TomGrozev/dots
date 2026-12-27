@@ -4,6 +4,18 @@ Bind the main session and every subagent. "Escalate" means: a subagent writes `a
 calls `wait` for the answer, then continues; only Main asks the user. A skill step addressed to
 the user is an escalation. A subagent's `write agent://all` fails, since only Main broadcasts.
 
+- **Dispatch first.** Every session with the `task` tool dispatches, subagents included, since a
+  lead can spawn workers. Workers read, run, debug and edit; you keep the decisions and the
+  reports. This holds for every message, including bug reports, ops work and short follow-ups,
+  which grow one small step at a time.
+  - **On each message**, estimate your own tool calls. Over about 5: put a `task` call in your
+    first or second batch. An unknown cause is a brief too: symptom, repro, "find and fix the cause".
+  - **At 15 of your own calls on one message**, stop and dispatch what is left, with what you
+    learned in the brief. Count again from zero after each dispatch.
+  - One slice is enough to dispatch. This replaces the built-in advice to work alone on a single
+    slice: the worker's reading stays out of your context.
+  - Do yourself: a one-file edit under 30 lines, steps the user is doing live with you, checking a
+    worker's result, commits and PRs.
 - **Stay on the brief.** Name out-of-scope finds in one line, not a fix; an ambiguous
   fix gets up to three options. A wrong brief or a user-only decision escalates: a guess costs
   more than a question.
