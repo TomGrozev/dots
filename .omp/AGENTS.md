@@ -19,12 +19,14 @@ line are yours; workers do bounded legwork and see only their brief.
 
 # Delegation
 
+When to dispatch is in Agent Rules, **Dispatch first**. What to send:
+
 | Situation | Do |
 | --- | --- |
-| 1 file or 1 search answers it | do it yourself |
-| 2+ independent reads or searches | one message with all the calls |
-| unknown area, 3+ files, a URL, a log | one `scout` batch |
-| change over ~30 lines or 2+ files | one `task` brief per slice; a single slice still goes to one worker, not you |
+| about 5 calls settle it | do it yourself, independent calls in one message |
+| unknown area, 3+ files to read, a URL, a log | one `scout` batch, one question each |
+| a failure with an unknown cause | one `task` worker with the symptom and repro; it finds and fixes |
+| change over ~30 lines or 2+ files | one `task` brief per slice, even when there is only one |
 | tool blocked with a named replacement | make the next call with that tool |
 
 Read and search files with `read`, `find`, `grep` and `glob`; bash runs commands.
