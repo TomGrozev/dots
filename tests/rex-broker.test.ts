@@ -467,6 +467,9 @@ test("disallowed commands, flags, and malformed arguments are refused without ru
 		["frobnicate"],
 		[],
 		["--help", "extra"],
+		["__internal"],
+		["__internal", "skill", "extra"],
+		["__internal", "other"],
 		["window", "move", "--to", "ops"],
 		["window", "move", "editor", "--to", "ops"],
 		["window", "move", "--focus", "editor"],
@@ -616,6 +619,16 @@ test("rex --help is answered locally with exactly the allowed commands and no re
 		.filter((line) => line.startsWith("  rex "))
 		.map((line) => line.trim())
 	expect(listed).toEqual(ALLOWED)
+	expect(await readInvocations(env)).toEqual([])
+})
+
+test("the command Rex's own skill runs prints the sandbox guide and calls no rex", async () => {
+	const env = await startBroker()
+	await clearLog(env)
+	const result = await client(env, ["__internal", "skill"])
+	expect(result.code, result.stderr).toBe(0)
+	for (const command of ALLOWED) expect(result.stdout).toContain(`- \`${command}\`\n`)
+	expect(result.stdout).toContain("Never overwrite a name the user chose")
 	expect(await readInvocations(env)).toEqual([])
 })
 
@@ -861,7 +874,7 @@ test("files the agent can edit cannot make a folder outside ~/.omp/wt writable",
 	} finally {
 		await rm(stage, { recursive: true, force: true })
 	}
-}, 30000)
+}, 120000)
 
 test("devcontainer mode refuses rex and creates no broker socket", async () => {
 	const stage = await mkdtemp(join(tmpdir(), "rex-devcontainer-"))

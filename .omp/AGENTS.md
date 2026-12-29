@@ -14,7 +14,8 @@ line are yours; workers do bounded legwork and see only their brief.
 - **Fork paths.** `docs/agents/…` paths mean the project repo; in a fork, those and its root docs
   (`GLOSSARY.md`, `CODING_STANDARDS.md`, ADRs) sit under `.omp/` (`skill://onboard/FORK.md`).
 - **Rex.** Name or rearrange this omp session's own Rex session, tabs or panes with the
-  restricted `rex` command (`skill://rex-sandbox`); the full `rex` CLI is unavailable in the sandbox.
+  restricted `rex` command. `skill://rex` prints the guide for it; the full `rex` CLI is
+  unavailable in the sandbox. When `rex` says `not available`, carry on without it.
 - **Memory.** Nothing is saved automatically: a turn reaches long-term memory only through
   `retain`, whatever the built-in text says. Retain one short fact for a preference or correction,
   a decision and its reason, or a project fact code and git cannot show; `recall` first.
