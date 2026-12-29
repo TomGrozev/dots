@@ -185,41 +185,49 @@ def require_id(obj, key, prefix):
         raise ValueError
     return value
 
+def optional(data, key, kind):
+    """Rex leaves out empty labels and sends null for empty lists."""
+    value = data.get(key)
+    if value is None:
+        return kind()
+    if not isinstance(value, kind):
+        raise ValueError
+    return value
+
 def parse_view(raw):
     """Strict parser for the fields the broker uses; other fields are ignored."""
     try:
         data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict) or not isinstance(data.get("label"), str):
+        if not isinstance(data, dict):
             raise ValueError
         sid = require_id(data, "session_id", "session:")
-        if not isinstance(data.get("windows"), list):
-            raise ValueError
+        session_label = optional(data, "label", str)
         windows, blocks, seen = [], [], set()
-        for win in data["windows"]:
-            if not isinstance(win, dict) or not isinstance(win.get("layers"), list):
+        for win in optional(data, "windows", list):
+            if not isinstance(win, dict):
                 raise ValueError
             wid = require_id(win, "window_id", "window:")
-            if wid in seen or not isinstance(win.get("label"), str):
+            if wid in seen:
                 raise ValueError
             seen.add(wid)
             win_blocks = []
-            for layer in win["layers"]:
-                if not isinstance(layer, dict) or not isinstance(layer.get("blocks"), list):
+            for layer in optional(win, "layers", list):
+                if not isinstance(layer, dict):
                     raise ValueError
-                for block in layer["blocks"]:
+                for block in optional(layer, "blocks", list):
                     if not isinstance(block, dict):
                         raise ValueError
                     bid = require_id(block, "block_id", "block:")
-                    if bid in seen or not isinstance(block.get("label"), str):
+                    if bid in seen:
                         raise ValueError
                     seen.add(bid)
-                    entry = {"id": bid, "label": block["label"], "window_id": wid}
+                    entry = {"id": bid, "label": optional(block, "label", str), "window_id": wid}
                     blocks.append(entry)
                     win_blocks.append(entry)
-            windows.append({"id": wid, "label": win["label"], "blocks": win_blocks})
+            windows.append({"id": wid, "label": optional(win, "label", str), "blocks": win_blocks})
     except (ValueError, UnicodeDecodeError):
         return None
-    return {"session_id": sid, "label": data["label"], "windows": windows, "blocks": blocks}
+    return {"session_id": sid, "label": session_label, "windows": windows, "blocks": blocks}
 
 def rex_env():
     env = os.environ.copy()

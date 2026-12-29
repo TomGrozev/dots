@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import net from "node:net"
 import { tmpdir } from "node:os"
@@ -743,6 +743,125 @@ test("slow session.view times out near the rex timeout and never runs a mutation
 	expect(elapsed).toBeLessThan(10000)
 	expect(await readInvocations(env)).toEqual([LOOKUP])
 }, 20000)
+
+test("labels Rex leaves out and null lists do not break the session view", async () => {
+	const view = viewJson((v) => {
+		const raw = v as unknown as Record<string, unknown>
+		delete raw.label
+		const first = v.windows[0] as unknown as Record<string, unknown>
+		delete first.label
+		const block = v.windows[0]!.layers[0]!.blocks[0] as unknown as Record<string, unknown>
+		delete block.label
+		v.windows[0]!.layers.push({ layer_id: "layer:x", kind: "floating", layout: null, blocks: null as never })
+		v.windows[1]!.layers = null as never
+	})
+	const env = await startBrokerWithView(view)
+	const renamed = await client(env, ["window", "rename", "Main"])
+	expect(renamed.code, renamed.stderr).toBe(0)
+	expect(await readInvocations(env)).toEqual([LOOKUP, [...PREFIX, "window", "rename", W1, "Main"]])
+	const listed = await client(env, ["window", "ls", "--json"])
+	expect(listed.code, listed.stderr).toBe(0)
+	expect(listed.stdout).toContain(W2)
+})
+
+test("files the agent can edit cannot make a folder outside ~/.omp/wt writable", async () => {
+	// Not under the temp folder: the wrapper refuses every worktree base there.
+	const stage = await realpath(await mkdtemp(join(REPO, "tests", ".worktree-base-")))
+	try {
+		const repo = join(stage, "repo")
+		const home = join(stage, "home")
+		const work = join(home, "work")
+		const tools = join(stage, "tools")
+		const target = join(home, "Library", "LaunchAgents")
+		const allowed = join(home, ".omp", "wt", "team")
+		for (const dir of [join(repo, "bin"), join(work, ".omp"), tools, target, allowed, join(home, ".local", "lib", "omp")]) {
+			await mkdir(dir, { recursive: true })
+		}
+		// Its own repo, so the wrapper does not take this checkout as the launch root.
+		expect(await Bun.spawn(["git", "init", "-q", work], { stdout: "ignore", stderr: "ignore" }).exited).toBe(0)
+		await copyFile(join(REPO, "bin", "omp-sandbox"), join(repo, "bin", "omp-sandbox"))
+		await writeFile(join(repo, "bin", "dots-mode"), "#!/bin/sh\necho macos\n", { mode: 0o755 })
+		await writeFile(join(repo, "bin", "agent-git-wiring"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+		await writeFile(join(home, ".local", "lib", "omp", "omp"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+		// macOS realpath has no -m, and without it the wrapper ignores the setting.
+		await writeFile(
+			join(tools, "realpath"),
+			`#!${PYTHON}\nimport os, sys\nprint(os.path.realpath(sys.argv[-1]))\n`,
+			{ mode: 0o755 },
+		)
+		await symlink(target, join(home, ".omp", "wt", "link"))
+		const outside = join(stage, "owner.yml")
+		await writeFile(outside, `worktree:\n  base: ${target}\n`)
+		await symlink(join(work, "overlay.yml"), join(stage, "linked.yml"))
+		await writeFile(join(work, "overlay.yml"), `worktree:\n  base: ${target}\n`)
+
+		const run = async (base: string | null, args: string[] = []) => {
+			await writeFile(join(work, ".omp", "config.yml"), base ? `worktree:\n  base: ${base}\n` : "")
+			const proc = Bun.spawn(["bash", join(repo, "bin", "omp-sandbox"), ...args], {
+				cwd: work,
+				env: cleanEnv({
+					HOME: home,
+					PATH: `${tools}:${process.env.PATH}`,
+					OMP_AGENT_CONFIG_DIR: join(stage, "agent-config"),
+					OMP_SANDBOX_DOTS_RW: undefined,
+					OMP_SANDBOX_PRINT: "1",
+					OMP_SANDBOX_EXEC: undefined,
+					// Set, so the wrapper does not read the real keys from the Keychain.
+					NEURALWATT_API_KEY: "test",
+					ANTHROPIC_OAUTH_TOKEN: "test",
+					OMP_SANDBOX: undefined,
+					OMP_NO_SANDBOX: undefined,
+					OMP_WORKTREE_DIR: undefined,
+					OMP_SANDBOX_RW: undefined,
+					PI_CONFIG_FILES: undefined,
+					OMP_PROFILE: undefined,
+					PI_PROFILE: undefined,
+					REX_BLOCK: undefined,
+				}),
+				stdout: "pipe",
+				stderr: "pipe",
+			})
+			const [code, stdout, stderr] = await Promise.all([
+				proc.exited,
+				new Response(proc.stdout as ReadableStream).text(),
+				new Response(proc.stderr as ReadableStream).text(),
+			])
+			expect(code, stderr).toBe(0)
+			const roots = stdout
+				.split("\n")
+				.filter((line) => line.startsWith("(allow file-write"))
+				.flatMap((line) => [...line.matchAll(/\(subpath "([^"]*)"\)/g)].map((match) => match[1]))
+			return { roots, stderr }
+		}
+
+		for (const [base, args] of [
+			[target, []],
+			[join(home, ".omp", "wt", "link"), []],
+			[join(home, ".omp", "wt", "..", "..", "Library", "LaunchAgents"), []],
+			[null, ["--config", "overlay.yml"]],
+			[null, ["--config", join(stage, "linked.yml")]],
+		] as [string | null, string[]][]) {
+			const refused = await run(base, args)
+			expect(refused.stderr).toContain("may only choose a directory under ~/.omp/wt")
+			expect(refused.roots).not.toContain(target)
+			expect(refused.roots).toContain(join(home, ".omp", "wt"))
+		}
+
+		const inside = await run(allowed)
+		expect(inside.stderr).not.toContain("refused")
+		expect(inside.roots).toContain(allowed)
+		expect((await run(null, ["--config", outside])).roots).toContain(target)
+
+		await mkdir(join(work, "agent"), { recursive: true })
+		await writeFile(join(work, "agent", "config.yml"), `worktree:\n  base: ${target}\n`)
+		await mkdir(join(home, ".omp", "profiles"), { recursive: true })
+		const profile = await run(null, ["--profile", "../../work"])
+		expect(profile.stderr).toContain("ignoring profile name")
+		expect(profile.roots).not.toContain(target)
+	} finally {
+		await rm(stage, { recursive: true, force: true })
+	}
+}, 30000)
 
 test("devcontainer mode refuses rex and creates no broker socket", async () => {
 	const stage = await mkdtemp(join(tmpdir(), "rex-devcontainer-"))

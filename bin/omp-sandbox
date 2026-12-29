@@ -624,12 +624,17 @@ canonical_worktree_path() {
 
 # Print why a candidate worktree directory is unsafe, or return 1 when it is
 # allowed. Trusted means the owner set it outside the writable repo (env,
-# overlay or global config); project config is writable by the agent, so it
-# cannot unlock protected state under ~/.omp.
+# overlay or global config). The agent can edit project config, and this
+# directory becomes writable at the next launch, so an untrusted setting may
+# only pick a directory under ~/.omp/wt.
 worktree_refusal_reason() {
   local p=$1 trusted=$2 reason root
   if [ -e "$p" ] && [ ! -d "$p" ]; then
     printf 'not a directory\n'
+    return 0
+  fi
+  if [ "$trusted" != 1 ] && ! path_under "$p" "$home_dir/.omp/wt"; then
+    printf 'files the agent can edit may only choose a directory under ~/.omp/wt\n'
     return 0
   fi
   if reason=$(path_refusal_reason "$p"); then
@@ -766,7 +771,14 @@ if [ "$worktree_selected" = 0 ]; then
     /*) _overlay=$_raw ;;
     *) _overlay="$pwd_real/$_raw" ;;
     esac
-    if apply_worktree_setting_file "$_overlay" 1 "--config $_raw"; then
+    _trusted=1
+    _overlay_real=$(real_path "$_overlay" 2>/dev/null) || _overlay_real=$_overlay
+    for _root in "$launch_path" "$home_dir/.omp/wt"; do
+      if path_under "$_overlay" "$_root" || path_under "$_overlay_real" "$_root"; then
+        _trusted=0
+      fi
+    done
+    if apply_worktree_setting_file "$_overlay" "$_trusted" "--config $_raw"; then
       worktree_selected=1
       break
     fi
@@ -779,6 +791,12 @@ if [ "$worktree_selected" = 0 ] &&
 fi
 
 worktree_profile=${worktree_profile:-${OMP_PROFILE:-${PI_PROFILE:-}}}
+case "$worktree_profile" in
+*/* | . | ..)
+  warn "ignoring profile name $worktree_profile: it must not be a path"
+  worktree_profile=""
+  ;;
+esac
 if [ -z "$worktree_profile" ] || [ "$worktree_profile" = default ]; then
   _agent_cfg_dir=${PI_CODING_AGENT_DIR:-$home_dir/.omp/agent}
 else
