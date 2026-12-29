@@ -37,7 +37,9 @@ exact label only one item has; short IDs are refused.
 ## When to act
 
 Name the session after the task or branch once the task is clear, if the session still has a
-default name. Act without asking for that rename. Never overwrite a name the user chose.
+default name. Act without asking for that rename. Never overwrite a name the user chose. Rex's
+default names are two random words for a session (`silent-basin`), `Window 226cd8ef` for a tab
+and `shell` for a pane. If you cannot tell, ask.
 
 Act only when the user asks for the rest: moving or swapping tabs and panes, and renaming tabs
 the agent is not in.
