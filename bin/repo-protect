@@ -3,8 +3,11 @@
 # repo-protect: configure a repository so only the repository admin can push to
 # protected refs, on both forges. Protected refs are the default branch, main,
 # master, develop, release/** and all tags. The default branch takes changes
-# only by a reviewed PR, squash-merged from the forge's web UI. The agent is a
-# plain write collaborator; it can push any other branch, open a PR, and push
+# only by a PR, squash-merged from the forge's web UI: GitHub requires one
+# approving review, while Forgejo has no approval requirement (it has no
+# per-bot bypass, so Renovate can merge unattended, and any write collaborator
+# can too). The agent is a plain write collaborator; it can push any other
+# branch, open a PR, and push
 # updates to that PR's branch. On GitHub, when the Renovate app is installed on
 # the repository, its pull requests skip the approval requirement and it may
 # merge them itself; it still cannot push to a protected branch directly.
@@ -69,13 +72,13 @@ GITHUB_PROTECTED_TAGS_RULESET='{"name":"protected-tags","target":"tag","enforcem
 
 FORGEJO_REPO_EDIT='{"allow_merge_commits":false,"allow_rebase":false,"allow_rebase_explicit":false,"allow_rebase_update":false,"allow_squash_merge":true,"allow_fast_forward_only_merge":false,"allow_manual_merge":false,"default_merge_style":"squash","default_delete_branch_after_merge":true}'
 # branch_name is only accepted on create; Forgejo deprecated it for edits.
-FORGEJO_PROTECT='{"enable_push":false,"enable_push_whitelist":false,"required_approvals":1,"dismiss_stale_approvals":true,"ignore_stale_approvals":false,"block_on_rejected_reviews":true,"block_on_outdated_branch":false,"enable_merge_whitelist":false,"apply_to_admins":false}'
+FORGEJO_PROTECT='{"enable_push":false,"enable_push_whitelist":false,"required_approvals":0,"dismiss_stale_approvals":true,"ignore_stale_approvals":false,"block_on_rejected_reviews":true,"block_on_outdated_branch":false,"enable_merge_whitelist":false,"apply_to_admins":false}'
 # Protected branches main, master, develop and release/**: push stays enabled
 # but goes through the push whitelist, which holds only the repository owner.
 # The body is completed at run time with the owner's login. Forgejo accepts a
 # rule for a branch that does not exist yet, and a pattern rule covers branches
 # created later.
-FORGEJO_OWNER_PUSH_PROTECT='{"enable_push":true,"enable_push_whitelist":true,"required_approvals":1,"dismiss_stale_approvals":true,"ignore_stale_approvals":false,"block_on_rejected_reviews":true,"block_on_outdated_branch":false,"enable_merge_whitelist":false,"apply_to_admins":false}'
+FORGEJO_OWNER_PUSH_PROTECT='{"enable_push":true,"enable_push_whitelist":true,"required_approvals":0,"dismiss_stale_approvals":true,"ignore_stale_approvals":false,"block_on_rejected_reviews":true,"block_on_outdated_branch":false,"enable_merge_whitelist":false,"apply_to_admins":false}'
 FORGEJO_PROTECTED_BRANCHES='main master develop release/**'
 # Old repo-protect versions protected every branch except the agent branch
 # prefix as one glob. Keep its exact pattern so a re-run can find and delete
@@ -529,7 +532,7 @@ protect_forgejo() {
       '$protect + {branch_name: $branch}')
     request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$body"
   fi
-  say "branch protection $branch: $verb: 1 approval, stale approvals dismissed, rejected reviews block, no direct pushes"
+  say "branch protection $branch: $verb: no required approvals, stale approvals dismissed, rejected reviews block, no direct pushes"
 
   # The owner-only rules need a user login in their whitelists, and an
   # organization owner is a team-based account, so an org repository skips them
@@ -569,17 +572,32 @@ protect_forgejo() {
       # also covers pattern rules with a "/" whose name some proxies redirect
       # when URL-encoded, so the update request cannot reach Forgejo.
       if forgejo_rule_unchanged "$rules" "$rule" "$body"; then
-        say "branch protection $rule: unchanged: pushes only by $owner_login, 1 approval, stale approvals dismissed, rejected reviews block"
+        say "branch protection $rule: unchanged: pushes only by $owner_login, no required approvals, stale approvals dismissed, rejected reviews block"
         continue
       fi
-      request PATCH "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded" "$body"
+      if [ "${rule#*/}" != "$rule" ]; then
+        # A proxy that normalizes slashes redirects a PATCH on a name with "/"
+        # before it reaches Forgejo; warn and continue so the remaining rules
+        # and tags still apply. The web UI can edit this one rule by hand.
+        request_raw PATCH "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded" "$body"
+        case $HTTP_STATUS in
+        2*) ;;
+        307 | 308)
+          say "warning: branch protection $rule: not updated: the server redirects encoded slashes; edit it in the forge web UI"
+          continue
+          ;;
+        *) die "PATCH $FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded: HTTP $HTTP_STATUS: $(error_detail "$REPLY")" ;;
+        esac
+      else
+        request PATCH "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded" "$body"
+      fi
       verb=updated
     else
       create_body=$(jq -cn --argjson protect "$body" --arg rule "$rule" \
         '$protect + {rule_name: $rule}')
       request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$create_body"
     fi
-    say "branch protection $rule: $verb: pushes only by $owner_login, 1 approval, stale approvals dismissed, rejected reviews block"
+    say "branch protection $rule: $verb: pushes only by $owner_login, no required approvals, stale approvals dismissed, rejected reviews block"
   done
 
   body=$(jq -cn --arg owner "$owner_login" \
@@ -721,7 +739,7 @@ dry_run_forgejo() {
     '$protect + {branch_name: $branch}')
   print_request GET "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded"
   print_request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$body"
-  say "branch protection $branch: would create, or update in place when it already exists: 1 approval, stale approvals dismissed, rejected reviews block, no direct pushes"
+  say "branch protection $branch: would create, or update in place when it already exists: no required approvals, stale approvals dismissed, rejected reviews block, no direct pushes"
 
   # Without credentials the owner cannot be read; $OWNER is the owner's login
   # for a personal repository, which is the shape this default is for.
@@ -757,15 +775,15 @@ dry_run_forgejo() {
     if [ "$protections_known" = 1 ]; then
       if jq -e --arg rule "$rule" 'any(.[]; .rule_name == $rule)' >/dev/null 2>&1 <<<"$protections"; then
         print_request PATCH "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded" "$body"
-        say "branch protection $rule: would update: pushes only by $OWNER, 1 approval, stale approvals dismissed, rejected reviews block"
+        say "branch protection $rule: would update: pushes only by $OWNER, no required approvals, stale approvals dismissed, rejected reviews block"
       else
         print_request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$create_body"
-        say "branch protection $rule: would create: pushes only by $OWNER, 1 approval, stale approvals dismissed, rejected reviews block"
+        say "branch protection $rule: would create: pushes only by $OWNER, no required approvals, stale approvals dismissed, rejected reviews block"
       fi
     else
       print_request GET "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded"
       print_request POST "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections" "$create_body"
-      say "branch protection $rule: would create, or update in place when it already exists: pushes only by $OWNER, 1 approval, stale approvals dismissed, rejected reviews block"
+      say "branch protection $rule: would create, or update in place when it already exists: pushes only by $OWNER, no required approvals, stale approvals dismissed, rejected reviews block"
     fi
   done
 
