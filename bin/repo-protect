@@ -25,6 +25,15 @@
 
 set -euo pipefail
 
+# Colour only on a terminal, and never when NO_COLOR is set, so piped output
+# and logs stay plain.
+C_RESET= C_BOLD= C_RED= C_GREEN= C_YELLOW= C_BLUE= C_CYAN=
+if [ -t 1 ] && [ -z "${NO_COLOR-}" ] && [ "${TERM-}" != dumb ]; then
+  C_RESET=$'\033[0m' C_BOLD=$'\033[1m'
+  C_RED=$'\033[31m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m'
+  C_BLUE=$'\033[34m' C_CYAN=$'\033[36m'
+fi
+
 GITHUB_API=https://api.github.com
 # The Renovate GitHub App (app id 2740). When it is installed on the repository,
 # it bypasses the approval requirement for its own pull requests and can merge
@@ -103,7 +112,11 @@ EOF
 }
 
 die() {
-  printf 'repo-protect: %s\n' "$*" >&2
+  if [ -t 2 ] && [ -z "${NO_COLOR-}" ] && [ "${TERM-}" != dumb ]; then
+    printf '\033[1m\033[31mrepo-protect:\033[0m \033[31m%s\033[0m\n' "$*" >&2
+  else
+    printf 'repo-protect: %s\n' "$*" >&2
+  fi
   exit 1
 }
 
@@ -129,11 +142,50 @@ if [ -r "$config" ]; then
 fi
 
 say() {
-  printf '%s: %s\n' "$SLUG" "$*"
+  local msg=$* subject detail prefix tail colour
+  if [ -z "$C_RESET" ]; then
+    printf '%s: %s\n' "$SLUG" "$msg"
+    return 0
+  fi
+  case $msg in
+  warning:*)
+    printf '%s%s:%s %s%s%s\n' "$C_BOLD" "$SLUG" "$C_RESET" "$C_BOLD$C_YELLOW" "$msg" "$C_RESET"
+    return 0
+    ;;
+  esac
+  subject=${msg%%: *}
+  if [ "$subject" = "$msg" ]; then
+    printf '%s%s:%s %s\n' "$C_BOLD$C_CYAN" "$SLUG" "$C_RESET" "$msg"
+    return 0
+  fi
+  detail=${msg#*: }
+  for prefix in "would create" "would update" "would delete" "would add" "would accept" \
+    "already has access" "push access" "write access" "invitation accepted" \
+    "no pending invitation found" "app not installed" "created" "updated" "unchanged" "deleted"; do
+    case $detail in
+    "$prefix" | "$prefix":* | "$prefix",* | "$prefix "*) ;;
+    *) continue ;;
+    esac
+    tail=${detail#"$prefix"}
+    case $prefix in
+    created | updated | unchanged | "would create" | "would update" | "would add" | "would accept" | \
+      "already has access" | "push access" | "write access" | "invitation accepted")
+      colour=$C_GREEN ;;
+    deleted | "would delete" | "no pending invitation found" | "app not installed")
+      colour=$C_YELLOW ;;
+    esac
+    printf '%s%s%s: %s%s%s: %s%s%s%s\n' \
+      "$C_CYAN" "$SLUG" "$C_RESET" "$C_BOLD" "$subject" "$C_RESET" \
+      "$C_BOLD$colour" "$prefix" "$C_RESET" "$tail"
+    return 0
+  done
+  printf '%s%s%s: %s%s%s: %s\n' \
+    "$C_CYAN" "$SLUG" "$C_RESET" "$C_BOLD" "$subject" "$C_RESET" "$detail"
 }
 
 print_request() {
-  printf 'DRY-RUN %s %s\n' "$1" "$2"
+  printf '%sDRY-RUN%s %s%s%s %s\n' \
+    "$C_BOLD$C_YELLOW" "$C_RESET" "$C_BOLD$C_CYAN" "$1" "$C_RESET" "$2"
   [ -n "${3-}" ] || return 0
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$3" | jq . | sed 's/^/    /'
@@ -169,6 +221,17 @@ request_raw() {
   REPLY=${response%$'\n'*}
 }
 
+# The useful text of an API error: GitHub and Forgejo put it in `message`,
+# beside documentation URLs and other noise; fall back to the raw body.
+error_detail() {
+  local message=
+  if command -v jq >/dev/null 2>&1; then
+    message=$(jq -r 'if type == "object" then (.message // empty) else empty end' \
+      <<<"$1" 2>/dev/null) || message=
+  fi
+  printf '%s' "${message:-$1}"
+}
+
 # One request a real run sends. In --dry-run it is printed, never sent.
 request() {
   local method=$1 url=$2 body=${3-}
@@ -179,7 +242,10 @@ request() {
   request_raw "$method" "$url" "$body"
   case $HTTP_STATUS in
   2*) ;;
-  *) die "$method $url: HTTP $HTTP_STATUS: $REPLY" ;;
+  307 | 308)
+    die "$method $url: HTTP $HTTP_STATUS redirect: the server rejected the encoded path (a proxy in front of the forge may normalize slashes)"
+    ;;
+  *) die "$method $url: HTTP $HTTP_STATUS: $(error_detail "$REPLY")" ;;
   esac
 }
 
@@ -194,7 +260,7 @@ fetch() {
   response=${response%$'\n'*}
   case $status in
   2*) printf '%s\n' "$response" ;;
-  *) die "GET $1: HTTP $status: $response" ;;
+  *) die "GET $1: HTTP $status: $(error_detail "$response")" ;;
   esac
 }
 
@@ -399,10 +465,31 @@ protect_github() {
   report_other_github_rulesets "$rulesets"
 }
 
+# True when the named Forgejo branch protection exists and every field of the
+# desired body already has that value there.
+forgejo_rule_unchanged() {
+  jq -e --arg rule "$2" --argjson want "$3" '
+    [.[] | select(.rule_name == $rule)] as $found |
+    ($found | length) == 1 and
+    ($found[0] as $r | $want | to_entries | all(. as $e |
+      ($e.key == "rule_name") or ($r[$e.key] == $e.value)))
+  ' <<<"$1" >/dev/null 2>&1
+}
+
+# fj reads XDG_DATA_HOME/forgejo-cli on Linux but ignores XDG on macOS, where
+# it uses $HOME/Library/Application Support/forgejo-cli.forgejo-cli.
 forgejo_stored_token() {
-  local file=${XDG_DATA_HOME:-$HOME/.local/share}/forgejo-cli/keys.json
-  [ -r "$file" ] || return 1
-  jq -er --arg host "$FORGEJO_HOST" '.hosts[$host].token' "$file" 2>/dev/null
+  local file
+  for file in \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/forgejo-cli/keys.json" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/forgejo-cli/keys.json" \
+    "$HOME/Library/Application Support/forgejo-cli.forgejo-cli/keys.json"; do
+    if [ -r "$file" ] &&
+      jq -er --arg host "$FORGEJO_HOST" '.hosts[$host].token' "$file" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 # The Forgejo host: the agent gets write access, the repo only offers squash
@@ -447,10 +534,16 @@ protect_forgejo() {
   # The owner-only rules need a user login in their whitelists, and an
   # organization owner is a team-based account, so an org repository skips them
   # instead of creating rules that would whitelist nobody.
+  # Forgejo's repository owner has no GitHub-style `type` field, so ask the
+  # users API: an organization is not a user and cannot go in a push whitelist.
   owner_login=$(json_field '.owner.login' "$repo_json")
-  owner_type=$(json_field '.owner.type' "$repo_json")
-  if [ "$owner_type" != User ] || [ "$owner_login" = null ]; then
-    say "warning: repository owner is not readable as a user account; protected branches and tags were left unprotected"
+  if [ "$owner_login" = null ] || [ -z "$owner_login" ]; then
+    say "warning: repository owner is not readable; protected branches and tags were left unprotected"
+    return 0
+  fi
+  encoded=$(jq -rn --arg u "$owner_login" '$u | @uri')
+  if [ "$(http_status "$FORGEJO_API/users/$encoded")" != 200 ]; then
+    say "warning: repository owner $owner_login is not a user account (an organization); protected branches and tags were left unprotected"
     return 0
   fi
 
@@ -468,9 +561,17 @@ protect_forgejo() {
     # The default branch rule already blocks every direct push.
     [ "$rule" = "$branch" ] && continue
     encoded=$(jq -rn --arg b "$rule" '$b | @uri')
-    http=$(http_status "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded")
     verb=created
-    if [ "$http" = 200 ]; then
+    # Look the rule up in the list: the single-rule GET misses a pattern rule
+    # whose branch does not exist, and the POST then fails as a duplicate.
+    if jq -e --arg rule "$rule" 'any(.[]; .rule_name == $rule)' >/dev/null 2>&1 <<<"$rules"; then
+      # A rule already carrying every field of the body needs no PATCH. That
+      # also covers pattern rules with a "/" whose name some proxies redirect
+      # when URL-encoded, so the update request cannot reach Forgejo.
+      if forgejo_rule_unchanged "$rules" "$rule" "$body"; then
+        say "branch protection $rule: unchanged: pushes only by $owner_login, 1 approval, stale approvals dismissed, rejected reviews block"
+        continue
+      fi
       request PATCH "$FORGEJO_API/repos/$OWNER/$REPO/branch_protections/$encoded" "$body"
       verb=updated
     else
@@ -753,9 +854,10 @@ SLUG=$OWNER/$REPO
 
 suffix=
 if [ "$DRY_RUN" = 1 ]; then
-  suffix=' (dry run)'
+  suffix="$C_BOLD$C_YELLOW (dry run)$C_RESET"
 fi
-printf 'repo-protect: %s on %s%s\n' "$SLUG" "$HOST" "$suffix"
+printf '%srepo-protect%s: %s%s%s on %s%s%s%s\n' \
+  "$C_BOLD" "$C_RESET" "$C_BOLD$C_CYAN" "$SLUG" "$C_RESET" "$C_BLUE" "$HOST" "$C_RESET" "$suffix"
 
 if [ "$HOST" = github.com ]; then
   if [ "$DRY_RUN" = 1 ]; then dry_run_github; else protect_github; fi
