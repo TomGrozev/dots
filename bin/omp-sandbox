@@ -243,6 +243,25 @@ if [ -z "$real_omp" ]; then
   exit 127
 fi
 
+# omp prepends --resume-prefix to the resume command it reports over OSC 7577.
+# Report $HOME/.local/bin/omp as the launcher, then the real binary's path, then
+# --restore; Rex can resume through the wrapper, and the wrapper strips the
+# real binary's path from the front before launching it under the sandbox.
+# Rex's rule names that exact link. Report it only when it resolves to this
+# running wrapper; otherwise omit --resume-prefix so the report names the real
+# binary directly and matches no rule (fail closed).
+launcher_path="$HOME/.local/bin/omp"
+launcher_args=()
+if [ "$(real_path "$launcher_path" 2>/dev/null || true)" = "$script_path" ]; then
+  launcher_prefix=${launcher_path//\\/\\\\}
+  launcher_prefix=${launcher_prefix//\"/\\\"}
+  launcher_prefix="[\"$launcher_prefix\"]"
+  launcher_args=(--resume-prefix "$launcher_prefix")
+fi
+if [ "${1:-}" = "$real_omp" ]; then
+  shift
+fi
+
 # Inside the macOS Seatbelt run, agent shells may resolve this wrapper again.
 # A process cannot apply a second restrictive Seatbelt profile (sandbox_apply
 # returns 71), so when OMP_SANDBOX is set and the probe proves we are already
@@ -1750,6 +1769,119 @@ while [ -e "$restart_file" ]; do
 done
 cleanup_paths+=("$restart_file")
 
+# Restricted `rex` inside the sandbox: a host-side broker (bin/rex-broker)
+# owns the real Rex client call, the launch block and server, and the session
+# allowlist. The sandboxed client only carries argv over a per-launch 0600
+# socket; the shim shadows the real binary on PATH. The broker is started as a
+# child of the wrapper and killed on exit (and exits by itself if the wrapper
+# dies), so a broker failure only costs the `rex` command, never the launch.
+rex_broker_script=$dots_dir/bin/rex-broker
+python_bin=""
+_python_candidate=$(command -v python3 2>/dev/null) || _python_candidate=""
+if [ -n "$_python_candidate" ]; then
+  python_bin=$(real_path "$_python_candidate" 2>/dev/null) || python_bin=""
+fi
+real_rex=""
+if [ -n "${REX_BLOCK:-}" ] && [ -n "${REX_SERVER:-}" ]; then
+  _rex_candidate=""
+  if [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/rex" ]; then
+    _rex_candidate=$REX_BIN_DIR/rex
+  elif [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/Rex" ]; then
+    _rex_candidate=$REX_BIN_DIR/Rex
+  else
+    _rex_candidate=$(command -v rex 2>/dev/null) || _rex_candidate=""
+  fi
+  if [ -n "$_rex_candidate" ]; then
+    real_rex=$(real_path "$_rex_candidate" 2>/dev/null) || real_rex=""
+  fi
+fi
+rex_broker_pid=""
+rex_broker_dir=""
+rex_broker_sock=""
+rex_broker_setup_done=0
+
+# True when the executable, or the link it was found through, lies under a root
+# the sandbox can write, where an agent could replace it.
+rex_path_is_writable() {
+  local found=$1 target link root
+  target=$(real_path "$found" 2>/dev/null) || return 0
+  link=$(real_path "$(dirname "$found")" 2>/dev/null) || return 0
+  [ -n "$target" ] && [ -n "$link" ] || return 0
+  link=$link/$(basename "$found")
+  local -a roots=("$launch_path" "$worktree_dir")
+  [ "$dots_rw" = 1 ] && roots+=("$dots_dir")
+  roots+=("${sandbox_rw_paths[@]}" "${git_extra_rw_paths[@]}" \
+    "${agent_rw_dirs[@]}" "${agent_rw_files[@]}")
+  for root in "${roots[@]}"; do
+    [ -n "$root" ] || continue
+    path_under "$target" "$root" && return 0
+    path_under "$link" "$root" && return 0
+  done
+  return 1
+}
+
+setup_rex_broker() {
+  local shim=$1 i=0
+  [ "$rex_broker_setup_done" = 1 ] && return 0
+  rex_broker_setup_done=1
+  if [ "$dots_mode" = "devcontainer" ]; then
+    printf '%s\n' '#!/bin/sh' \
+      'printf "%s\n" "rex: not available in this mode" >&2' \
+      'exit 1' >"$shim/rex"
+    chmod 755 "$shim/rex"
+    return 0
+  fi
+  if [ -z "$python_bin" ] || [ ! -f "$rex_broker_script" ] ||
+    rex_path_is_writable "$_python_candidate"; then
+    printf '%s\n' '#!/bin/sh' \
+      'printf "%s\n" "rex: not available in this sandbox" >&2' \
+      'exit 1' >"$shim/rex"
+  else
+    printf '%s\n' '#!/bin/sh' \
+      '# Restricted rex: requests go to the host session broker.' \
+      "exec \"$python_bin\" -I \"$rex_broker_script\" client \"\$@\"" >"$shim/rex"
+  fi
+  chmod 755 "$shim/rex"
+  # Not launched in Rex: the client keeps a clear refusal and no socket.
+  [ -n "${REX_BLOCK:-}" ] && [ -n "${REX_SERVER:-}" ] || return 0
+  if [ -z "$real_rex" ] || rex_path_is_writable "$_rex_candidate"; then
+    warn "REX_BLOCK is set but no safe rex binary was found; rex commands will be refused"
+    return 0
+  fi
+  if [ -z "$python_bin" ] || [ ! -f "$rex_broker_script" ] ||
+    rex_path_is_writable "$_python_candidate"; then
+    warn "python3 is required for the rex session broker; rex commands will be refused"
+    return 0
+  fi
+  rex_broker_dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-rex.XXXXXX") || {
+    warn "cannot create the rex session broker dir; rex commands will be refused"
+    return 0
+  }
+  chmod 700 "$rex_broker_dir"
+  cleanup_paths+=("$rex_broker_dir")
+  rex_broker_sock=$rex_broker_dir/sock
+  export OMP_REX_BROKER_SOCK="$rex_broker_sock"
+  [ -n "${OMP_SANDBOX_PRINT:-}" ] && return 0
+  "$python_bin" -I "$rex_broker_script" serve \
+    --socket "$rex_broker_sock" \
+    --block "$REX_BLOCK" \
+    --server "$REX_SERVER" \
+    --rex "$real_rex" \
+    --parent-pid "$$" >"$rex_broker_dir/broker.log" 2>&1 &
+  rex_broker_pid=$!
+  while [ "$i" -lt 40 ]; do
+    [ -S "$rex_broker_sock" ] && return 0
+    kill -0 "$rex_broker_pid" 2>/dev/null || break
+    sleep 0.05 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  warn "rex session broker failed to start; rex commands will be refused"
+  kill "$rex_broker_pid" 2>/dev/null || true
+  wait "$rex_broker_pid" 2>/dev/null || true
+  rex_broker_pid=""
+  unset OMP_REX_BROKER_SOCK
+}
+
 # Run the sandbox in its own session/process group and kill that group before
 # reviewing git metadata, so ordinary detached children cannot change it
 # between review and exit. A child that calls setsid escapes the group; the
@@ -1785,6 +1917,11 @@ cleanup() {
   [ "$cleanup_done" = 1 ] && return 0
   cleanup_done=1
   terminate_sandbox
+  if [ -n "$rex_broker_pid" ]; then
+    kill -TERM "$rex_broker_pid" 2>/dev/null || true
+    wait "$rex_broker_pid" 2>/dev/null || true
+    rex_broker_pid=""
+  fi
   if [ "$git_tamper_check" = 1 ]; then
     git_tamper_check=0
     git_tamper_review
@@ -2613,6 +2750,7 @@ if [ "$env_only" = 1 ]; then
     warn "cannot create the agent omp shim"
     exit 1
   }
+  setup_rex_broker "$shim_dir"
   export PATH="$shim_dir${PATH:+:$PATH}"
 
   # Human credentials and overrides must not leak into the agent process tree.
@@ -2909,7 +3047,7 @@ PERL
         run_devcontainer_session "$setpriv_bin" "${landlock_args[@]}" -- bash -c "$OMP_SANDBOX_EXEC"
         exit $?
       fi
-      run_devcontainer_session "$setpriv_bin" "${landlock_args[@]}" -- "$real_omp" "$@"
+      run_devcontainer_session "$setpriv_bin" "${landlock_args[@]}" -- "$real_omp" "${launcher_args[@]}" "$@"
       exit $?
     fi
     if [ -n "${OMP_SANDBOX_EXEC:-}" ]; then
@@ -3156,9 +3294,10 @@ PERL
     # commands outside Seatbelt; allow only the agent's own sockets and the
     # system resolver/log sockets. General TCP/UDP stays allowed: omp needs it.
     add_rule '(deny network-outbound (remote unix-socket))'
-    for p in "$seatbelt_tmp" "$gpg_home" \
+    for p in "$seatbelt_tmp" "$gpg_home" "$rex_broker_dir" \
       "$home_dir/.omp/run/session-owners" "$home_dir/.omp/run/mnemopi" \
       "$home_dir/.omp/run/codebase-memory-mcp"; do
+      [ -n "$p" ] || continue
       sbpl_quote "$p"
       add_rule '(allow network-outbound (remote unix-socket (subpath %s)))' "$sbpl_lit"
     done
@@ -3204,7 +3343,7 @@ PERL
       "$sandbox_exec" -p "$profile_text" -- bash -c "$OMP_SANDBOX_EXEC"
       exit $?
     fi
-    "$sandbox_exec" -p "$profile_text" -- "$real_omp" --config "$overlay" "$@"
+    "$sandbox_exec" -p "$profile_text" -- "$real_omp" --config "$overlay" "${launcher_args[@]}" "$@"
     exit $?
   fi
 
@@ -3274,6 +3413,7 @@ shim_dir=$(mktemp -d "${TMPDIR:-/tmp}/omp-sandbox-$$-bin.XXXXXX") || {
 }
 cleanup_paths+=("$shim_dir")
 ln -s "$real_omp" "$shim_dir/omp" || exit 1
+setup_rex_broker "$shim_dir"
 
 clean_path=""
 old_ifs=$IFS
@@ -3537,6 +3677,12 @@ bwrap_args+=(
 
 bwrap_args+=(--ro-bind "$overlay" /run/omp-sandbox-config.yml)
 bwrap_args+=(--ro-bind "$shim_dir" /run/omp-sandbox-bin)
+if [ -n "$rex_broker_dir" ]; then
+  bwrap_args+=(--ro-bind "$rex_broker_dir" /run/omp-rex-broker)
+  bwrap_args+=(--setenv OMP_REX_BROKER_SOCK /run/omp-rex-broker/sock)
+else
+  bwrap_args+=(--unsetenv OMP_REX_BROKER_SOCK)
+fi
 
 # The dots checkout is mounted at its real path, so the dotfile symlinks the
 # tmpfs home dropped can be recreated with --symlink. Scan the two levels that
@@ -3634,6 +3780,40 @@ if [ "$launch_rw" = 0 ]; then
   done
 fi
 
+if [ -n "${REX_SERVER:-}" ]; then
+  # A real Rex unix socket under a tree that is visible inside bwrap (the home
+  # is a tmpfs, /run and /tmp are fresh, so the default /run/user/... path is
+  # already hidden) would let the agent talk to Rex directly and bypass the
+  # broker. Mask the socket path with /dev/null when it lands in a bound tree.
+  case "$REX_SERVER" in
+  unix://*)
+    rex_sock_path=${REX_SERVER#unix://}
+    case "$rex_sock_path" in
+    /*)
+      if [ -n "$python_bin" ]; then
+        rex_sock_path=$("$python_bin" -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$rex_sock_path" 2>/dev/null) || rex_sock_path=""
+      fi
+      ;;
+    *) rex_sock_path="" ;; # abstract (@name) or relative: not a filesystem path
+    esac
+    if [ -n "$rex_sock_path" ]; then
+      rex_sock_visible=0
+      for _root in "$dots_dir" "$home_dir/Projects" "$home_dir/go" "$home_dir/.omp" \
+        "$home_dir/.cache" "$home_dir/.bun" "$home_dir/.cargo" "$home_dir/.asdf" \
+        "$home_dir/.local" "$home_dir/.config/r3" "$home_dir/.oh-my-zsh" \
+        "$home_dir/.agents" "$home_dir/.diagram-design" "$launch_path" \
+        "${sandbox_rw_paths[@]}" "${git_extra_rw_paths[@]}"; do
+        [ -n "$_root" ] || continue
+        path_under "$rex_sock_path" "$_root" && rex_sock_visible=1
+      done
+      if [ "$rex_sock_visible" = 1 ] && [ -S "$rex_sock_path" ]; then
+        bwrap_args+=(--ro-bind /dev/null "$rex_sock_path")
+      fi
+    fi
+    ;;
+  esac
+fi
+
 if [ -n "${OMP_SANDBOX_PRINT:-}" ]; then
   printf 'bwrap'
   printf ' %q' "${bwrap_args[@]}"
@@ -3689,5 +3869,5 @@ if [ -n "${OMP_SANDBOX_EXEC:-}" ]; then
   exit $?
 fi
 
-"$bwrap_bin" "${bwrap_args[@]}" -- "$real_omp" --config /run/omp-sandbox-config.yml "$@"
+"$bwrap_bin" "${bwrap_args[@]}" -- "$real_omp" --config /run/omp-sandbox-config.yml "${launcher_args[@]}" "$@"
 exit $?

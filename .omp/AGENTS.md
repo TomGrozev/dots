@@ -13,6 +13,8 @@ line are yours; workers do bounded legwork and see only their brief.
   sign-off. Opening a PR pushes the branch, so it counts as publishing and follows the ask rule.
 - **Fork paths.** `docs/agents/…` paths mean the project repo; in a fork, those and its root docs
   (`GLOSSARY.md`, `CODING_STANDARDS.md`, ADRs) sit under `.omp/` (`skill://onboard/FORK.md`).
+- **Rex.** Name or rearrange this omp session's own Rex session, tabs or panes with the
+  restricted `rex` command (`skill://rex-sandbox`); the full `rex` CLI is unavailable in the sandbox.
 - **Memory.** Nothing is saved automatically: a turn reaches long-term memory only through
   `retain`, whatever the built-in text says. Retain one short fact for a preference or correction,
   a decision and its reason, or a project fact code and git cannot show; `recall` first.

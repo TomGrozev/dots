@@ -121,6 +121,21 @@ unset _p
 ZSH_DISABLE_COMPFIX=true
 source $ZSH/oh-my-zsh.sh
 
+# Rex tabs show the window title, where oh-my-zsh puts `user@host:path` at the
+# prompt and the full command line while one runs. Both get cut off in a tab, so
+# send the directory name (with the host over SSH) and the command name.
+ZSH_THEME_TERM_TITLE_IDLE="${SSH_CONNECTION:+%m:}%c"
+ZSH_THEME_TERM_TAB_TITLE_IDLE="$ZSH_THEME_TERM_TITLE_IDLE"
+
+# Runs after oh-my-zsh's own preexec hook, so this title is the one that stays.
+_short_title_preexec() {
+  emulate -L zsh
+  setopt extended_glob
+  local cmd=${1[(wr)^(*=*|sudo|ssh|mosh|-*)]:t}
+  [[ -z $cmd ]] || title "${cmd//\%/%%}"
+}
+add-zsh-hook preexec _short_title_preexec
+
 # User configuration
 
 # export MANPATH="/usr/local/man:$MANPATH"
