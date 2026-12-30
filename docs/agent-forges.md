@@ -150,7 +150,7 @@ When the user asks the agent to update a PR, the agent adds a worktree for that 
 When the agent was not asked to change the branch itself, and only needs to answer review comments, it stacks a PR:
 
 ```sh
-git worktree add --no-track -b fix/review-note ~/.omp/wt/<repo>/review-note origin/your-branch
+omp worktree add -b fix/review-note ~/.omp/wt/<repo>/review-note origin/your-branch
 cd ~/.omp/wt/<repo>/review-note
 git commit ...
 gh pr create -R <owner>/<repo> --head fix/review-note --base your-branch --title ... --body-file ...

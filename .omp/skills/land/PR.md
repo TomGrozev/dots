@@ -26,7 +26,7 @@ Before opening the PR, offer one r3 round (hitl work, or afk work with a note th
 
 ## Publish
 
-Opening the PR pushes the branch, which is publishing: it is covered by the ask rule in `.omp/AGENTS.md` § Ask before you act.
+Opening the PR pushes the branch, which is publishing: do it only once the user has chosen the PR landing, or in a case that asks nothing (§ Hand-offs, an unattended run).
 
 Push it with `git push -u origin <branch>`, one branch per push. Commits are signed with the agent's own GPG key on both forges, so they arrive verified. The agent rebases only when asked, and pushes the rebase with `git push --force-with-lease`; nothing else is rewritten. If the remote branch holds commits the local branch lacks, git rejects the push: report it, never force.
 
