@@ -1291,9 +1291,9 @@ fi
 # both modes: the codebase-memory server is how the pod's agent learns the
 # ticket's repo, and the other two are hosted (context7, gh_grep).
 if [ "$DOTS_MODE" = "agent-pod" ]; then
-  omp_entries=(config.yml mcp.json AGENTS.md PERSONALITY.md WATCHDOG.md TITLE_SYSTEM.md agents extensions rules themes)
+  omp_entries=(config.yml mcp.json AGENTS.md PERSONALITY.md WATCHDOG.md TITLE_SYSTEM.md agents extensions model-instructions rules themes)
 else
-  omp_entries=(config.yml config-devcontainer.yml mcp.json AGENTS.md PERSONALITY.md WATCHDOG.md TITLE_SYSTEM.md agents extensions rules skills themes)
+  omp_entries=(config.yml config-devcontainer.yml mcp.json AGENTS.md PERSONALITY.md WATCHDOG.md TITLE_SYSTEM.md agents extensions model-instructions rules skills themes)
 fi
 
 for entry in "${omp_entries[@]}"; do

@@ -115,7 +115,7 @@ this mode skips the shell installs (oh-my-zsh, p10k), the interactive wiring
 linked, so mise shims resolve their pinned versions) and the devcontainer's
 `config-devcontainer.yml` overlay. It links the authored
 agent config (`~/.omp/agent/` gets `mcp.json`, `AGENTS.md`, `RULES.md`,
-`PERSONALITY.md`, `agents/`, `rules/`, `extensions/`, `themes/`,
+`PERSONALITY.md`, `agents/`, `rules/`, `extensions/`, `model-instructions/`, `themes/`,
 `skills/{implement,land,writing-prose}` and
 `agent-workflow.html`) plus the
 cc-safety-net policy, the omp plugins (`cc-safety-net` and `omp-neuralwatt`)
