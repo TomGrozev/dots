@@ -1,5 +1,5 @@
 ---
-models: "**/deepseek-*"
+models: "**"
 at: specialized_tools
 ---
 Policy blocks these bash commands, so each attempt wastes a turn. Make the tool call first:
