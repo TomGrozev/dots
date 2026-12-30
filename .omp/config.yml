@@ -89,6 +89,10 @@ task:
   maxRecursionDepth: 2
   enableEffort: true
   maxEffort: medium
+  # The parent's level would otherwise cap its subagents (omp 19.8.6). A DeepSeek
+  # main session on `auto` can resolve to low, which would run the Opus reviewers
+  # and designer below their fixed medium. (2026-12-30)
+  capEffortAtParent: false
   showResolvedModelBadge: true
   # Warns at 60 requests, stops at 90. Oversized briefs hit it; the fix is a
   # smaller slice (RULES.global.md), not a higher number. In 273 subagent
@@ -637,6 +641,12 @@ treeFilterMode: default
 error:
   notify: "on"
 hideThinkingBlock: true
+# Claude only (beta): shows short titles of the current work while the thinking
+# itself stays hidden.
+thinkingTitles: true
+# A message sent during a run gets its answer in a side conversation; only a
+# request to act reaches the agent. Enter twice quickly sends it directly.
+steeringTarget: aside
 personality: pragmatic
 update:
   auto: true
