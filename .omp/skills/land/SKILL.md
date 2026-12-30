@@ -43,7 +43,7 @@ Where notes go:
 
 **Show the card**. Print the card. About 15 lines, no paragraphs. The same card is the r3 summary and the PR body. **Done when** the card is printed.
 
-**Ask how to land**. One `ask`: the recommendation in plain words first, then only the options the situation allows, for example, for an afk change, "I'd open a PR: PR, or leave it?". The publish question follows AGENTS.md § Ask before you act: opening a PR pushes a branch, so it is publishing. **Done when** one option is chosen.
+**Ask how to land**. One `ask`: the recommendation in plain words first, then only the options the situation allows, for example, for an afk change, "I'd open a PR: PR, or leave it?". Say that opening a PR pushes the branch, so choosing it approves the publishing. **Done when** one option is chosen.
 
 Read the file for the chosen option and follow only it; the PR option also reads `COMMIT.md`.
 

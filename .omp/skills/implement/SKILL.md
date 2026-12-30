@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Implement
 
-Implement the work described by one ticket. One ticket per fresh session, every mode: the ticket is self-contained, so nothing from another ticket's session is needed. You orchestrate; `task` workers do the build legwork (AGENTS.md § Delegation).
+Implement the work described by one ticket. One ticket per fresh session, every mode: the ticket is self-contained, so nothing from another ticket's session is needed. You orchestrate; `task` workers do the build legwork.
 
 The steps below run in every mode. A hitl ticket adds two review gates; `implement/HITL.md` holds the gate steps and the surface definition. This file says only when to open it.
 
