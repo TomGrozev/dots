@@ -644,9 +644,6 @@ hideThinkingBlock: true
 # Claude only (beta): shows short titles of the current work while the thinking
 # itself stays hidden.
 thinkingTitles: true
-# A message sent during a run gets its answer in a side conversation; only a
-# request to act reaches the agent. Enter twice quickly sends it directly.
-steeringTarget: aside
 personality: pragmatic
 update:
   auto: true
