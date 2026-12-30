@@ -145,12 +145,13 @@ Step 4 is the reason for step 3: upstream sees your commits, signed and authored
 
 ## Working on an open PR branch
 
-When the user asks the agent to update a PR, the agent checks out that PR's branch, commits on it, and pushes normally. No stacked PR is needed.
+When the user asks the agent to update a PR, the agent adds a worktree for that PR's branch, commits there, and pushes normally. No stacked PR is needed.
 
 When the agent was not asked to change the branch itself, and only needs to answer review comments, it stacks a PR:
 
 ```sh
-git checkout -b fix/review-note your-branch
+git worktree add --no-track -b fix/review-note ~/.omp/wt/<repo>/review-note origin/your-branch
+cd ~/.omp/wt/<repo>/review-note
 git commit ...
 gh pr create -R <owner>/<repo> --head fix/review-note --base your-branch --title ... --body-file ...
 ```

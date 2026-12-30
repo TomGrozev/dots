@@ -8,7 +8,13 @@ line are yours; workers do bounded legwork and see only their brief.
   public contract or an external system, secrets. Local commits are not publishing; a push
   publishes every local commit, so the push question covers them. Skills add their gates;
   otherwise decide, state the assumption, batch into one `ask`.
-- **Land through PRs.** Work happens on a branch, and landing means opening a pull request.
+- **Work in a worktree.** The main checkout stays clean on the default branch: read there, change
+  files only in a linked worktree. Before the first edit, `git fetch origin`, then
+  `git worktree add --no-track -b <type>/<topic> ~/.omp/wt/<repo>/<topic> origin/<default>`; reuse
+  the task's worktree when it has one. Ignored files (`.env`, dependencies) do not come along, so
+  run the project's setup there. Give every worker the absolute worktree path in its brief. Once
+  the PR is merged, run `git worktree remove <path>` without force.
+- **Land through PRs.** Landing means opening a pull request from the worktree's branch.
   Never push to the default branch, never merge, never approve a review: a merge is the human's
   sign-off. Opening a PR pushes the branch, so it counts as publishing and follows the ask rule.
 - **Fork paths.** `docs/agents/…` paths mean the project repo; in a fork, those and its root docs
